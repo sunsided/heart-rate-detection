@@ -1,193 +1,197 @@
+//! Camera capture on a background thread.
+
 use crate::fps_counter::FpsCounter;
+use crate::frame::Frame;
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::{
     CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
 };
 use nokhwa::{Camera, NokhwaError};
-use opencv::core::{Scalar, CV_8UC3};
-use opencv::imgproc::{cvt_color, COLOR_RGB2BGR};
-use opencv::prelude::*;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvError, SendError, SyncSender};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::{sync, thread};
+use std::sync::mpsc::{RecvError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 
+/// Captures frames from one camera on a background thread and keeps the newest one.
 pub struct CameraCapture {
-    pub frame_rate: u32,
-    pub resolution: Resolution,
+    /// Set to `true` to stop the capture thread.
     cancellation: Arc<AtomicBool>,
+    /// The capture thread. `None` after it was joined.
     handle: Option<JoinHandle<Result<(), ThreadError>>>,
-    pub frame: Arc<Mutex<Cell<Option<Mat>>>>,
+    /// The newest frame that nobody took yet.
+    frame: Arc<Mutex<Option<Arc<Frame>>>>,
 }
 
 impl CameraCapture {
-    pub const CAMERA_CAPTURE_WIDTH: u32 = 640;
-    pub const CAMERA_CAPTURE_HEIGHT: u32 = 480;
-    pub const CAMERA_CAPTURE_IDEAL_FPS: u32 = 30;
+    /// Requested frame width in pixels. The camera can select a different size.
+    const CAPTURE_WIDTH: u32 = 640;
+    /// Requested frame height in pixels.
+    const CAPTURE_HEIGHT: u32 = 480;
+    /// Requested frame rate. In low light many cameras deliver fewer frames.
+    const IDEAL_FPS: u32 = 30;
 
+    /// Opens camera `index` and starts the capture thread.
+    ///
+    /// The thread sends one [`FrameNotification`] to `notify` for each new frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the camera cannot be opened.
     pub fn try_new_from_index(
         index: CameraIndex,
         notify: SyncSender<FrameNotification>,
     ) -> Result<Self, CameraError> {
-        nokhwa::nokhwa_initialize(|successful| {
-            if !successful {
-                panic!("Initialization failed.")
-            }
-        });
+        nokhwa::nokhwa_initialize(|_| {});
 
         let cancellation = Arc::new(AtomicBool::new(false));
-
-        let frame = Arc::new(Mutex::new(Cell::new(None)));
-
-        let (init_tx, init_rx) = sync::mpsc::sync_channel(0);
+        let frame = Arc::new(Mutex::new(None));
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel(0);
         let handle = thread::spawn({
-            let cancellation = cancellation.clone();
-            let frame = frame.clone();
-            move || Self::run_thread(index, init_tx, cancellation, frame, notify)
+            let cancellation = Arc::clone(&cancellation);
+            let frame = Arc::clone(&frame);
+            move || run_thread(index, &init_tx, &cancellation, &frame, &notify)
         });
 
-        let (frame_rate, resolution) = init_rx
-            .recv()
-            .map_err(|e| CameraError::InitChannelError(InitializationError::ReceiveFailed(e)))?;
-
-        Ok(Self {
-            frame_rate,
-            resolution,
+        let opened = init_rx.recv()?;
+        let mut capture = Self {
             cancellation,
             handle: Some(handle),
             frame,
-        })
-    }
-
-    pub fn frame(&self) -> Option<Mat> {
-        let lock = self.frame.lock().unwrap();
-        lock.replace(None)
-    }
-
-    fn run_thread(
-        index: CameraIndex,
-        tx: SyncSender<(u32, Resolution)>,
-        cancellation: Arc<AtomicBool>,
-        target_buffer: Arc<Mutex<Cell<Option<Mat>>>>,
-        notify: SyncSender<FrameNotification>,
-    ) -> Result<(), ThreadError> {
-        let format = CameraFormat::new(
-            Resolution::new(Self::CAMERA_CAPTURE_WIDTH, Self::CAMERA_CAPTURE_HEIGHT),
-            FrameFormat::MJPEG,
-            Self::CAMERA_CAPTURE_IDEAL_FPS,
-        );
-
-        // TODO: Try to use RGBA format
-        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(format));
-        let mut camera = Camera::new(index, requested)
-            .map_err(|e| ThreadError::CameraInitializationFailed(e))?;
-        camera
-            .open_stream()
-            .map_err(|e| ThreadError::CameraInitializationFailed(e))?;
-
-        let frame_rate = camera.frame_rate();
-        let resolution = camera.resolution();
-
-        if let Err(e) = tx.send((frame_rate, resolution)) {
-            return Err(ThreadError::InitChannelError(e));
+        };
+        if let Err(e) = opened {
+            capture.handle = None;
+            return Err(CameraError::Open(e));
         }
 
-        // The buffer used to wrap the camera frame in. Simply refers to the last data pointer.
-        // TODO: Use CV_8UC4 with RGBA capture?
-        let mut capture_buffer = Mat::new_rows_cols_with_default(
-            resolution.height() as _,
-            resolution.width() as _,
-            CV_8UC3,
-            Scalar::default(),
-        )
-        .map_err(|e| ThreadError::OpenCvError(e))?;
+        Ok(capture)
+    }
 
-        let mut fps = FpsCounter::new();
-        while !cancellation.load(Ordering::Acquire) {
-            let frame = camera
-                .frame()
-                .map_err(|e| ThreadError::CameraCaptureFailed(e))?;
-
-            // Decode into the capture buffer.
-            let mut dst = capture_buffer
-                .data_bytes_mut()
-                .map_err(|e| ThreadError::OpenCvError(e))?;
-            frame
-                .decode_image_to_buffer::<RgbFormat>(&mut dst)
-                .map_err(|e| ThreadError::CameraDecodeFailed(e))?;
-
-            // Swap color planes.
-            let mut bgr_buffer = Mat::new_rows_cols_with_default(
-                resolution.height() as _,
-                resolution.width() as _,
-                CV_8UC3,
-                Scalar::default(),
-            )
-            .map_err(|e| ThreadError::OpenCvError(e))?;
-            // TODO: Account for number of channels (RGBA).
-            cvt_color(&capture_buffer, &mut bgr_buffer, COLOR_RGB2BGR, 3)
-                .map_err(|e| ThreadError::OpenCvError(e))?;
-
-            let target_buffer = target_buffer.lock().map_err(|_e| ThreadError::LockError)?;
-
-            // Swap the buffer and notify.
-            target_buffer.set(Some(bgr_buffer));
-
-            let fps = fps.tick();
-            notify
-                .try_send(FrameNotification::NewFrame { fps: fps as _ })
-                .ok();
-        }
-
-        notify.try_send(FrameNotification::Stopped).ok();
-        Ok(())
+    /// Takes the newest frame, or returns `None` if there is no new frame.
+    pub fn frame(&self) -> Option<Arc<Frame>> {
+        lock(&self.frame).take()
     }
 }
 
 impl Drop for CameraCapture {
     fn drop(&mut self) {
         self.cancellation.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            handle.join().expect("join failed").ok();
+        if let Some(Ok(Err(e))) = self.handle.take().map(JoinHandle::join) {
+            eprintln!("Camera capture stopped: {e}");
         }
     }
 }
 
+/// Opens the camera, reports the result on `init`, then captures until `cancellation` is set.
+fn run_thread(
+    index: CameraIndex,
+    init: &SyncSender<Result<(), NokhwaError>>,
+    cancellation: &AtomicBool,
+    target: &Mutex<Option<Arc<Frame>>>,
+    notify: &SyncSender<FrameNotification>,
+) -> Result<(), ThreadError> {
+    let mut camera = match open(index) {
+        Ok(camera) => {
+            init.send(Ok(())).ok();
+            camera
+        }
+        Err(e) => {
+            init.send(Err(e)).ok();
+            return Ok(());
+        }
+    };
+
+    let mut fps = FpsCounter::new();
+    let result = loop {
+        if cancellation.load(Ordering::Acquire) {
+            break Ok(());
+        }
+
+        match capture(&mut camera) {
+            Ok(frame) => *lock(target) = Some(Arc::new(frame)),
+            Err(e) => break Err(e),
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "frame rates are below 1000, so f32 shows them exactly enough"
+        )]
+        let fps = fps.tick() as f32;
+        notify.try_send(FrameNotification::NewFrame { fps }).ok();
+    };
+
+    notify.try_send(FrameNotification::Stopped).ok();
+    result
+}
+
+/// Opens camera `index` with the format closest to 640 × 480 MJPEG at 30 fps.
+fn open(index: CameraIndex) -> Result<Camera, NokhwaError> {
+    let format = CameraFormat::new(
+        Resolution::new(CameraCapture::CAPTURE_WIDTH, CameraCapture::CAPTURE_HEIGHT),
+        FrameFormat::MJPEG,
+        CameraCapture::IDEAL_FPS,
+    );
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(format));
+    let mut camera = Camera::new(index, requested)?;
+    camera.open_stream()?;
+
+    Ok(camera)
+}
+
+/// Waits for the next camera frame and decodes it to RGB.
+fn capture(camera: &mut Camera) -> Result<Frame, ThreadError> {
+    let buffer = camera.frame().map_err(ThreadError::Capture)?;
+    let image = buffer
+        .decode_image::<RgbFormat>()
+        .map_err(ThreadError::Decode)?;
+    let (width, height) = image.dimensions();
+
+    Frame::new(
+        usize::try_from(width).map_err(|_| ThreadError::FrameSize)?,
+        usize::try_from(height).map_err(|_| ThreadError::FrameSize)?,
+        image.into_raw(),
+    )
+    .ok_or(ThreadError::FrameSize)
+}
+
+/// Locks `mutex` and also accepts a poisoned lock.
+///
+/// The shared value is a plain frame slot that each write replaces in full.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A message from the capture thread.
 pub enum FrameNotification {
-    NewFrame { fps: f32 },
+    /// A new frame is ready. `fps` is the capture rate over the last second.
+    NewFrame {
+        /// Frames per second over the last second.
+        fps: f32,
+    },
+    /// The capture thread stopped.
     Stopped,
 }
 
+/// An error that prevents capture from starting.
 #[derive(Debug, thiserror::Error)]
 pub enum CameraError {
-    #[error(transparent)]
-    CameraInitializationFailed(#[from] NokhwaError),
-    #[error(transparent)]
-    InitChannelError(#[from] InitializationError),
+    /// The camera cannot be opened.
+    #[error("cannot open the camera: {0}")]
+    Open(NokhwaError),
+    /// The capture thread stopped before it reported a result.
+    #[error("the capture thread stopped during start-up")]
+    ThreadStopped(#[from] RecvError),
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum InitializationError {
-    #[error(transparent)]
-    ReceiveFailed(#[from] RecvError),
-    #[error(transparent)]
-    SendFailed(#[from] SendError<(u32, Resolution)>),
-}
-
+/// An error that stops the capture thread.
 #[derive(Debug, thiserror::Error)]
 enum ThreadError {
-    #[error(transparent)]
-    CameraInitializationFailed(NokhwaError),
-    #[error(transparent)]
-    CameraCaptureFailed(NokhwaError),
-    #[error(transparent)]
-    CameraDecodeFailed(NokhwaError),
-    #[error(transparent)]
-    InitChannelError(#[from] SendError<(u32, Resolution)>),
-    #[error(transparent)]
-    OpenCvError(#[from] opencv::Error),
-    #[error("Lock Guard poisoned")]
-    LockError,
+    /// The camera did not deliver a frame.
+    #[error("cannot read a frame: {0}")]
+    Capture(NokhwaError),
+    /// The frame cannot be decoded to RGB.
+    #[error("cannot decode a frame: {0}")]
+    Decode(NokhwaError),
+    /// The decoded frame has an unexpected size.
+    #[error("the decoded frame has an unexpected size")]
+    FrameSize,
 }

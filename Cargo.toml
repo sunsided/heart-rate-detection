@@ -7,10 +7,11 @@ edition = "2021"
 
 [dependencies]
 colorgrad = "0.6.2"
+eframe = "0.38.0"
+egui_plot = "0.39.0"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 minikalman = "0.9.1"
 nokhwa = { version = "0.10.4", features = ["input-native"] }
-# nokhwa = { git = "https://github.com/sunsided/nokhwa.git", rev = "db0a6322f99a15e9912868794bf46901b86b3b63", features = ["input-native", "opencv", "input-opencv"] }
-opencv = { version = "0.102.0", default-features = false, features = ["imgproc", "highgui", "clang-runtime"] }
 ruststft = "0.4.2"
 thiserror = "1.0.44"
 tract-onnx = "0.23"
@@ -18,5 +19,3 @@ tract-onnx = "0.23"
 [profile.dev.package."*"]
 opt-level = 3
 
-[dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
