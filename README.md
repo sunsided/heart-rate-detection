@@ -10,13 +10,23 @@ not usable yet, see [#6](https://github.com/sunsided/heart-rate-detection/issues
 ## Usage
 
 ```shell
-cargo run -- --list   # show available cameras and their indices
-cargo run -- 2        # use camera 2 (defaults to 0)
+cargo run --release -- --list   # show available cameras and their indices
+cargo run --release -- 2        # use camera 2 (defaults to 0)
+cargo run --release -- 2 --record pulse.csv   # also write the skin color of each frame
 ```
+
+Use `--release`: face detection takes about 30 ms per frame there, and several times
+longer in a debug build, which makes the face box lag behind.
+
+The recording has one row per camera frame: time in seconds, mean skin color
+(`r`, `g`, `b` from 0 to 1, empty without a face) and `face` (1 or 0). It is the raw
+input of the pulse pipeline, for offline analysis.
 
 The window shows the face box (green while the detection is fresh), the three skin
 regions used for sampling (forehead and the cheeks below the eyes, yellow), and the scrolling spectrum
-of the 0.7–4 Hz pulse band at the bottom. The top-left corner shows:
+of the 0.7–4 Hz pulse band at the bottom. Above the spectrum, a green line shows the
+last 10 seconds of the pulse wave. Like an ECG trace, but it is the blood volume
+pulse (PPG), so each beat is a smooth wave, not a sharp spike. The top-left corner shows:
 
 - `BPM`: the heart rate. It appears after about 14 seconds and stays `--` while the
   spectral peak is weak.

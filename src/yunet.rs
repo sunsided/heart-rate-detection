@@ -83,7 +83,7 @@ impl YuNet {
 
         let outputs = self
             .model
-            .run(tvec!(input_tensor(bgr, width, height).into()))?;
+            .run(tvec!(input_tensor(bgr, width, height)?.into()))?;
         let mut best: Option<Face> = None;
         for (scale, &stride) in STRIDES.iter().enumerate() {
             let heads = Heads::from_outputs(&outputs, scale)?;
@@ -99,20 +99,32 @@ impl YuNet {
 }
 
 /// Converts a BGR image into a zero-padded NCHW tensor with values from 0 to 255.
-fn input_tensor(bgr: &[u8], width: usize, height: usize) -> Tensor {
-    let mut input = tract_ndarray::Array4::<f32>::zeros((1, 3, INPUT_SIZE, INPUT_SIZE));
-    for (index, pixel) in bgr.as_chunks::<3>().0.iter().enumerate() {
-        let (row, column) = (index / width, index % width);
-        if row >= height {
-            break;
-        }
+///
+/// `bgr` holds exactly `width × height × 3` bytes, and both sizes are at most [`INPUT_SIZE`].
+///
+/// # Errors
+///
+/// Returns an error only if the tensor shape does not match its data, which the sizes above exclude.
+fn input_tensor(bgr: &[u8], width: usize, height: usize) -> TractResult<Tensor> {
+    let plane = INPUT_SIZE * INPUT_SIZE;
+    let mut values = vec![0.0_f32; 3 * plane];
+    let (blue, rest) = values.split_at_mut(plane);
+    let (green, red) = rest.split_at_mut(plane);
 
-        for (channel, &value) in pixel.iter().enumerate() {
-            input[[0, channel, row, column]] = f32::from(value);
+    for (row, pixels) in bgr.chunks_exact(width * 3).take(height).enumerate() {
+        let start = row * INPUT_SIZE;
+        let channels = blue[start..start + width]
+            .iter_mut()
+            .zip(&mut green[start..start + width])
+            .zip(&mut red[start..start + width]);
+        for (((b, g), r), pixel) in channels.zip(pixels.as_chunks::<3>().0) {
+            *b = f32::from(pixel[0]);
+            *g = f32::from(pixel[1]);
+            *r = f32::from(pixel[2]);
         }
     }
 
-    input.into()
+    Tensor::from_shape(&[1, 3, INPUT_SIZE, INPUT_SIZE], &values)
 }
 
 /// The four output heads of one scale. Each head holds one row per grid cell.

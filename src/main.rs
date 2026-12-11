@@ -3,22 +3,24 @@ mod face_detector;
 mod face_tracker;
 mod fps_counter;
 mod pulse;
+mod recorder;
 mod sample_spectrogram;
 mod skin;
 mod yunet;
 
 use crate::camera::{CameraCapture, FrameNotification};
 use crate::face_detector::FaceDetector;
-use crate::face_tracker::FaceTracker;
+use crate::face_tracker::{FacePose, FaceTracker};
 use crate::pulse::Reading;
+use crate::recorder::Recorder;
 use crate::sample_spectrogram::SampleSpectrogram;
 use colorgrad::Gradient;
 use nokhwa::utils::{ApiBackend, CameraIndex};
-use opencv::core::{add_weighted, Point, Rect, Scalar, Vec3b, CV_8UC3};
+use opencv::core::{add_weighted, Point, Rect, Scalar, Vec3b, Vector, CV_8UC3};
 use opencv::highgui::{imshow, wait_key};
-use opencv::imgproc::{put_text, rectangle, FONT_HERSHEY_SIMPLEX, LINE_AA};
+use opencv::imgproc::{line, polylines, put_text, rectangle, FONT_HERSHEY_SIMPLEX, LINE_AA};
 use opencv::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,9 @@ const KEY_CODE_ESCAPE: i32 = 27;
 
 /// Key that turns the pulse view on and off.
 const KEY_CODE_PULSE_VIEW: i32 = b'p' as i32;
+
+/// Height in pixels of the pulse trace strip above the spectrogram.
+const TRACE_HEIGHT: i32 = 70;
 
 /// Largest share of red in the face tint of the pulse view, from 0 to 1.
 const PULSE_TINT_STRENGTH: f64 = 0.45;
@@ -44,6 +49,14 @@ fn main() {
     let Some(index) = camera_index_from_args() else {
         return;
     };
+
+    let mut recorder = record_path_from_args().map(|path| match Recorder::create(&path) {
+        Ok(recorder) => recorder,
+        Err(e) => {
+            eprintln!("Cannot create {}: {e}", path.display());
+            std::process::exit(1);
+        }
+    });
 
     let palette = colorgrad::turbo();
     let face_detector = match FaceDetector::new(Path::new(FACE_MODEL_FILE)) {
@@ -91,6 +104,7 @@ fn main() {
     let color_skin = Scalar::new(0.0, 255.0, 255.0, -1.0);
     let mut last_reading = Reading::default();
     let mut pulse_view = false;
+    let mut trace = Vec::new();
 
     while let Ok(FrameNotification::NewFrame { fps: _fps }) = new_frame_notification.recv() {
         let mut bgr_buffer = match camera.frame() {
@@ -114,16 +128,20 @@ fn main() {
             color_red
         };
 
+        // Sample the skin before any drawing: the overlays must not leak into the measured color.
+        let skin_regions = sample_skin(
+            &bgr_buffer,
+            tracked_face,
+            &sample_spectrogram,
+            &mut recorder,
+        )
+        .unwrap();
+
         if let (true, Some(face)) = (pulse_view, tracked_face) {
             draw_pulse_tint(&mut bgr_buffer, face.rect, sample_spectrogram.pulse_level()).unwrap();
         }
 
         if let Some(face) = tracked_face {
-            let skin_regions = skin::regions(face.eyes, bgr_buffer.size().unwrap());
-            if let Some(rgb) = skin::mean_rgb(&bgr_buffer, &skin_regions).unwrap() {
-                sample_spectrogram.sample_and_hold(rgb);
-            }
-
             draw_box_around_face(&mut bgr_buffer, face.rect, &color).unwrap();
             for &region in &skin_regions {
                 draw_box_around_face(&mut bgr_buffer, region, &color_skin).unwrap();
@@ -137,6 +155,8 @@ fn main() {
             last_reading = reading;
         }
 
+        sample_spectrogram.copy_trace_into(&mut trace);
+        draw_pulse_trace(&mut bgr_buffer, &trace).unwrap();
         draw_reading(&mut bgr_buffer, reading, pulse_view).unwrap();
 
         update_spectrogram_display(
@@ -273,7 +293,7 @@ fn shift_spectrogram(histogram_buffer: &mut Mat) {
 /// No argument selects camera 0, a number selects that camera, and `--list`
 /// prints the available cameras. Returns `None` when the program should exit.
 fn camera_index_from_args() -> Option<CameraIndex> {
-    let Some(arg) = std::env::args().nth(1) else {
+    let Some(arg) = positional_args().next() else {
         return Some(CameraIndex::Index(0));
     };
 
@@ -294,8 +314,29 @@ fn camera_index_from_args() -> Option<CameraIndex> {
         return Some(CameraIndex::Index(index));
     }
 
-    eprintln!("Usage: heart-rate-detection [CAMERA_INDEX | --list]");
+    eprintln!("Usage: heart-rate-detection [CAMERA_INDEX] [--record FILE.csv] | --list");
     std::process::exit(2);
+}
+
+/// Returns the command-line arguments without the program name and without `--record FILE`.
+fn positional_args() -> impl Iterator<Item = String> {
+    let mut args = std::env::args().skip(1);
+    std::iter::from_fn(move || loop {
+        let arg = args.next()?;
+        if arg != "--record" {
+            return Some(arg);
+        }
+
+        args.next();
+    })
+}
+
+/// Returns the file after `--record` on the command line, if there is one.
+fn record_path_from_args() -> Option<PathBuf> {
+    std::env::args()
+        .skip_while(|arg| arg != "--record")
+        .nth(1)
+        .map(PathBuf::from)
 }
 
 /// Writes the heart rate, its confidence and the experimental HRV in the top-left corner of `frame`.
@@ -335,6 +376,103 @@ fn draw_reading(frame: &mut Mat, reading: Reading, pulse_view: bool) -> Result<(
     }
 
     Ok(())
+}
+
+/// Measures the mean skin color of `face` in `frame` and gives it to the pulse pipeline.
+///
+/// The color also goes to `recorder`, if there is one. A failed write stops the
+/// recording and the program continues. Returns the skin regions for display.
+///
+/// # Errors
+///
+/// Returns an [`opencv::Error`] when the frame cannot be read.
+fn sample_skin(
+    frame: &Mat,
+    face: Option<FacePose>,
+    spectrogram: &SampleSpectrogram,
+    recorder: &mut Option<Recorder>,
+) -> Result<Vec<Rect>, opencv::Error> {
+    let regions = match face {
+        Some(face) => skin::regions(face.eyes, frame.size()?),
+        None => Vec::new(),
+    };
+    let rgb = skin::mean_rgb(frame, &regions)?;
+    if let Some(rgb) = rgb {
+        spectrogram.sample_and_hold(rgb);
+    }
+
+    if let Some(Err(e)) = recorder.as_mut().map(|r| r.write(rgb)) {
+        eprintln!("Recording stopped: {e}");
+        *recorder = None;
+    }
+
+    Ok(regions)
+}
+
+/// Draws the pulse levels `trace` (oldest first, from -1 to 1) as a line above the spectrogram.
+///
+/// The line scrolls from right to left and shows the last 10 s of the pulse wave.
+///
+/// # Errors
+///
+/// Returns an [`opencv::Error`] when the line cannot be drawn.
+fn draw_pulse_trace(frame: &mut Mat, trace: &[f64]) -> Result<(), opencv::Error> {
+    let bottom = frame.rows() - HISTOGRAM_HEIGHT;
+    let middle = bottom - TRACE_HEIGHT / 2;
+    let amplitude = f64::from(TRACE_HEIGHT / 2 - 4);
+    let gray = Scalar::new(90.0, 90.0, 90.0, 0.0);
+    line(
+        frame,
+        Point::new(0, middle),
+        Point::new(HISTOGRAM_WIDTH, middle),
+        gray,
+        1,
+        LINE_AA,
+        0,
+    )?;
+
+    let last = trace.len().saturating_sub(1).max(1);
+    let points: Vector<Point> = trace
+        .iter()
+        .enumerate()
+        .map(|(i, level)| Point::new(trace_x(i, last), middle - to_pixel(level * amplitude)))
+        .collect();
+    let lines: Vector<Vector<Point>> = std::iter::once(points).collect();
+
+    polylines(
+        frame,
+        &lines,
+        false,
+        Scalar::new(80.0, 255.0, 80.0, 0.0),
+        2,
+        LINE_AA,
+        0,
+    )
+}
+
+/// Returns the x pixel of trace sample `index`, where sample `last` is at the right edge.
+fn trace_x(index: usize, last: usize) -> i32 {
+    let share = pulse_count(index) / pulse_count(last);
+
+    to_pixel(share * f64::from(HISTOGRAM_WIDTH))
+}
+
+/// Converts a trace sample count to `f64`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the trace holds at most 300 samples, so f64 holds the count exactly"
+)]
+fn pulse_count(count: usize) -> f64 {
+    count as f64
+}
+
+/// Rounds `value` to a whole pixel.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the values are pixel positions within the frame, so they fit in i32"
+)]
+fn to_pixel(value: f64) -> i32 {
+    value.round() as i32
 }
 
 /// Tints `face` in `frame` red, with a strength that follows the pulse `level` from -1 to 1.
