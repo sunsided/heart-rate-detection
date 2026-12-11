@@ -1,8 +1,7 @@
-use opencv::core::{Rect, Size};
+use opencv::core::{Rect, Size, Vector};
 use opencv::imgproc::{cvt_color, equalize_hist, resize, COLOR_BGR2GRAY, INTER_LINEAR};
 use opencv::objdetect::CascadeClassifier;
 use opencv::prelude::*;
-use opencv::types::VectorOfRect;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +19,10 @@ impl FaceDetector {
     const SCALE_FACTOR: f64 = 0.5_f64;
     const SCALE_FACTOR_INV: i32 = (1f64 / Self::SCALE_FACTOR) as i32;
 
-    const IOU_THRESHOLD: f32 = 0.8;
+    /// Overlap below which a new detection replaces the smoothed box at once.
+    ///
+    /// A low overlap means that the face moved fast or that a different face is in view.
+    const SNAP_IOU: f32 = 0.3;
 
     // TODO: Refactor into function returning Result
     pub fn new(xml_file: &PathBuf) -> Self {
@@ -74,7 +76,7 @@ impl FaceDetector {
         mut classifier: CascadeClassifier,
         detected_face: Arc<Mutex<Option<(bool, Rect)>>>,
     ) {
-        let mut last_detection = None;
+        let mut smoothed: Option<SmoothedRect> = None;
 
         loop {
             let image = {
@@ -87,37 +89,36 @@ impl FaceDetector {
                 let preprocessed = Self::preprocess_image(&image).unwrap();
                 let face = Self::detect_face(&mut classifier, preprocessed).unwrap();
 
-                if let Some(mut region) = face {
-                    // Debounce detections.
-                    let previous = match last_detection {
-                        None => {
-                            last_detection = Some(region);
-                            region
-                        }
-                        Some(previous) => previous,
-                    };
-
-                    let iou = Self::calculate_iou(&region, &previous);
-                    if iou < Self::IOU_THRESHOLD {
-                        last_detection = Some(region);
-                    } else {
-                        // Ensure wee use the debounced value.
-                        region = previous;
-                    }
-
-                    // Update detected face.
+                if let Some(region) = face {
+                    let box_ = Self::follow(&mut smoothed, region);
                     let mut detected_face = detected_face.lock().unwrap();
-                    *detected_face = Some((true, region));
+                    *detected_face = Some((true, box_));
                 } else {
                     // Mark detected face as stale.
                     let mut detected_face = detected_face.lock().unwrap();
-                    *detected_face = last_detection.map(|face| (false, face));
+                    *detected_face = smoothed.map(|face| (false, face.to_rect()));
                 }
             }
 
             // TODO: Sleep until a new image has arrived.
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Moves the smoothed box toward `region` and returns the new box.
+    ///
+    /// Small movements are smoothed, so the skin regions do not jump between
+    /// frames. A jump in the box causes a step in the color signal, and the
+    /// step adds noise to all frequencies. Large movements replace the box at once.
+    fn follow(smoothed: &mut Option<SmoothedRect>, region: Rect) -> Rect {
+        match smoothed {
+            Some(current) if Self::calculate_iou(&current.to_rect(), &region) >= Self::SNAP_IOU => {
+                current.follow(region);
+            }
+            _ => *smoothed = Some(SmoothedRect::from(region)),
+        }
+
+        smoothed.map_or(region, SmoothedRect::to_rect)
     }
 
     fn preprocess_image(frame: &Mat) -> Result<Mat, opencv::Error> {
@@ -172,7 +173,7 @@ impl FaceDetector {
             height: 0,
         };
 
-        let mut faces = VectorOfRect::new();
+        let mut faces = Vector::<Rect>::new();
         classifier.detect_multi_scale(
             &image,
             &mut faces,
@@ -218,5 +219,60 @@ impl FaceDetector {
             - intersection_area;
 
         intersection_area / union_area
+    }
+}
+
+/// Face box with sub-pixel position, for exponential smoothing.
+///
+/// The state is in floating point, because rounding after each step stops the
+/// box short of its target.
+#[derive(Debug, Clone, Copy)]
+struct SmoothedRect {
+    /// Left edge in pixels.
+    x: f64,
+    /// Top edge in pixels.
+    y: f64,
+    /// Width in pixels.
+    width: f64,
+    /// Height in pixels.
+    height: f64,
+}
+
+impl SmoothedRect {
+    /// Weight of a new detection in the smoothed box, from 0 to 1.
+    const ALPHA: f64 = 0.2;
+
+    /// Moves each edge of the box a share of [`Self::ALPHA`] toward `target`.
+    fn follow(&mut self, target: Rect) {
+        let target = Self::from(target);
+        self.x += Self::ALPHA * (target.x - self.x);
+        self.y += Self::ALPHA * (target.y - self.y);
+        self.width += Self::ALPHA * (target.width - self.width);
+        self.height += Self::ALPHA * (target.height - self.height);
+    }
+
+    /// Rounds the box to whole pixels.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the values are weighted means of i32 detections, so they fit in i32"
+    )]
+    fn to_rect(self) -> Rect {
+        Rect::new(
+            self.x.round() as i32,
+            self.y.round() as i32,
+            self.width.round() as i32,
+            self.height.round() as i32,
+        )
+    }
+}
+
+impl From<Rect> for SmoothedRect {
+    fn from(rect: Rect) -> Self {
+        Self {
+            x: f64::from(rect.x),
+            y: f64::from(rect.y),
+            width: f64::from(rect.width),
+            height: f64::from(rect.height),
+        }
     }
 }
