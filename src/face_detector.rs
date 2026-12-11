@@ -8,21 +8,35 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// Runs Haar cascade face detection on a background thread.
 pub struct FaceDetector {
+    /// The frame that waits for the next detection run. `None` while the thread works.
     image: Arc<Mutex<Option<Mat>>>,
+    /// `true` when the thread is ready for a new frame.
     need_new: Arc<AtomicBool>,
-    face: Arc<Mutex<Option<(bool, Rect)>>>,
+    /// The latest detection. `None` before the first face.
+    face: Arc<Mutex<Option<Detection>>>,
+}
+
+/// The latest result of the face detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detection {
+    /// Face box in full-frame pixels.
+    pub rect: Rect,
+    /// `true` if the latest detection run found this face.
+    ///
+    /// `false` if the latest run found no face, and `rect` is the previous face.
+    pub fresh: bool,
+    /// Number of the detection run that found `rect`.
+    ///
+    /// The number increases by 1 for each found face, so a changed number marks a new detection.
+    pub sequence: u64,
 }
 
 impl FaceDetector {
     // Reduced-size image dimensions for face detection
     const SCALE_FACTOR: f64 = 0.5_f64;
     const SCALE_FACTOR_INV: i32 = (1f64 / Self::SCALE_FACTOR) as i32;
-
-    /// Overlap below which a new detection replaces the smoothed box at once.
-    ///
-    /// A low overlap means that the face moved fast or that a different face is in view.
-    const SNAP_IOU: f32 = 0.3;
 
     // TODO: Refactor into function returning Result
     pub fn new(xml_file: &PathBuf) -> Self {
@@ -64,8 +78,8 @@ impl FaceDetector {
         *image = Some(mat.clone())
     }
 
-    /// Obtains the current face prediction.
-    pub fn face(&self) -> Option<(bool, Rect)> {
+    /// Returns the latest detection, or `None` before the first face.
+    pub fn face(&self) -> Option<Detection> {
         let face = self.face.lock().unwrap();
         *face
     }
@@ -74,9 +88,9 @@ impl FaceDetector {
         need_new: Arc<AtomicBool>,
         image: Arc<Mutex<Option<Mat>>>,
         mut classifier: CascadeClassifier,
-        detected_face: Arc<Mutex<Option<(bool, Rect)>>>,
+        detected_face: Arc<Mutex<Option<Detection>>>,
     ) {
-        let mut smoothed: Option<SmoothedRect> = None;
+        let mut latest: Option<Detection> = None;
 
         loop {
             let image = {
@@ -89,15 +103,8 @@ impl FaceDetector {
                 let preprocessed = Self::preprocess_image(&image).unwrap();
                 let face = Self::detect_face(&mut classifier, preprocessed).unwrap();
 
-                if let Some(region) = face {
-                    let box_ = Self::follow(&mut smoothed, region);
-                    let mut detected_face = detected_face.lock().unwrap();
-                    *detected_face = Some((true, box_));
-                } else {
-                    // Mark detected face as stale.
-                    let mut detected_face = detected_face.lock().unwrap();
-                    *detected_face = smoothed.map(|face| (false, face.to_rect()));
-                }
+                latest = Self::next_detection(latest, face);
+                *detected_face.lock().unwrap() = latest;
             }
 
             // TODO: Sleep until a new image has arrived.
@@ -105,20 +112,24 @@ impl FaceDetector {
         }
     }
 
-    /// Moves the smoothed box toward `region` and returns the new box.
+    /// Returns the detection after a run that found `face`.
     ///
-    /// Small movements are smoothed, so the skin regions do not jump between
-    /// frames. A jump in the box causes a step in the color signal, and the
-    /// step adds noise to all frequencies. Large movements replace the box at once.
-    fn follow(smoothed: &mut Option<SmoothedRect>, region: Rect) -> Rect {
-        match smoothed {
-            Some(current) if Self::calculate_iou(&current.to_rect(), &region) >= Self::SNAP_IOU => {
-                current.follow(region);
-            }
-            _ => *smoothed = Some(SmoothedRect::from(region)),
-        }
+    /// Without a face, the previous detection stays and is marked as not fresh.
+    fn next_detection(previous: Option<Detection>, face: Option<Rect>) -> Option<Detection> {
+        let Some(rect) = face else {
+            return previous.map(|detection| Detection {
+                fresh: false,
+                ..detection
+            });
+        };
 
-        smoothed.map_or(region, SmoothedRect::to_rect)
+        let sequence = previous.map_or(0, |detection| detection.sequence.wrapping_add(1));
+
+        Some(Detection {
+            rect,
+            fresh: true,
+            sequence,
+        })
     }
 
     fn preprocess_image(frame: &Mat) -> Result<Mat, opencv::Error> {
@@ -200,79 +211,6 @@ impl FaceDetector {
             Ok(Some(scaled_face))
         } else {
             Ok(None)
-        }
-    }
-
-    fn calculate_iou(r1: &Rect, r2: &Rect) -> f32 {
-        let x_overlap = f32::max(
-            0.0,
-            f32::min((r1.x + r1.width) as f32, (r2.x + r2.width) as f32)
-                - f32::max(r1.x as f32, r2.x as f32),
-        );
-        let y_overlap = f32::max(
-            0.0,
-            f32::min((r1.y + r1.height) as f32, (r2.y + r2.height) as f32)
-                - f32::max(r1.y as f32, r2.y as f32),
-        );
-        let intersection_area = x_overlap * y_overlap;
-        let union_area = r1.width as f32 * r1.height as f32 + r2.width as f32 * r2.height as f32
-            - intersection_area;
-
-        intersection_area / union_area
-    }
-}
-
-/// Face box with sub-pixel position, for exponential smoothing.
-///
-/// The state is in floating point, because rounding after each step stops the
-/// box short of its target.
-#[derive(Debug, Clone, Copy)]
-struct SmoothedRect {
-    /// Left edge in pixels.
-    x: f64,
-    /// Top edge in pixels.
-    y: f64,
-    /// Width in pixels.
-    width: f64,
-    /// Height in pixels.
-    height: f64,
-}
-
-impl SmoothedRect {
-    /// Weight of a new detection in the smoothed box, from 0 to 1.
-    const ALPHA: f64 = 0.2;
-
-    /// Moves each edge of the box a share of [`Self::ALPHA`] toward `target`.
-    fn follow(&mut self, target: Rect) {
-        let target = Self::from(target);
-        self.x += Self::ALPHA * (target.x - self.x);
-        self.y += Self::ALPHA * (target.y - self.y);
-        self.width += Self::ALPHA * (target.width - self.width);
-        self.height += Self::ALPHA * (target.height - self.height);
-    }
-
-    /// Rounds the box to whole pixels.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the values are weighted means of i32 detections, so they fit in i32"
-    )]
-    fn to_rect(self) -> Rect {
-        Rect::new(
-            self.x.round() as i32,
-            self.y.round() as i32,
-            self.width.round() as i32,
-            self.height.round() as i32,
-        )
-    }
-}
-
-impl From<Rect> for SmoothedRect {
-    fn from(rect: Rect) -> Self {
-        Self {
-            x: f64::from(rect.x),
-            y: f64::from(rect.y),
-            width: f64::from(rect.width),
-            height: f64::from(rect.height),
         }
     }
 }

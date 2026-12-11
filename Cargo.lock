@@ -410,6 +410,7 @@ name = "heart-rate-detection"
 version = "0.1.0"
 dependencies = [
  "colorgrad",
+ "minikalman",
  "nokhwa",
  "opencv",
  "ruststft",
@@ -540,6 +541,16 @@ dependencies = [
  "foreign-types",
  "log",
  "objc",
+]
+
+[[package]]
+name = "minikalman"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d476e80acda50a0513cb921c2df5ba62540284cd408cb2cd4fc3425c431e4ab"
+dependencies = [
+ "libm",
+ "num-traits",
 ]
 
 [[package]]

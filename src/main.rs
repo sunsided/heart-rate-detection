@@ -1,5 +1,6 @@
 mod camera;
 mod face_detector;
+mod face_tracker;
 mod fps_counter;
 mod pulse;
 mod sample_spectrogram;
@@ -7,6 +8,7 @@ mod skin;
 
 use crate::camera::{CameraCapture, FrameNotification};
 use crate::face_detector::FaceDetector;
+use crate::face_tracker::FaceTracker;
 use crate::pulse::Reading;
 use crate::sample_spectrogram::SampleSpectrogram;
 use colorgrad::Gradient;
@@ -67,7 +69,8 @@ fn main() {
     let mut min_hist = 0.0;
     let mut max_hist = 0.0;
 
-    let mut last_detection = None;
+    let mut face_tracker = FaceTracker::new();
+    let mut last_sequence = None;
 
     let color_red = Scalar::new(0.0, 0.0, 255.0, -1.0);
     let color_green = Scalar::new(0.0, 255.0, 0.0, -1.0);
@@ -85,19 +88,18 @@ fn main() {
 
         face_detector.provide_image(&bgr_buffer);
 
-        let color = match face_detector.face() {
-            None => color_red,
-            Some((true, region)) => {
-                last_detection = Some(region);
-                color_green
-            }
-            Some((false, region)) => {
-                last_detection = Some(region);
-                color_red
-            }
+        // The tracker predicts every frame and blends in each detection once.
+        let detection = face_detector.face();
+        let new_detection = detection.filter(|d| Some(d.sequence) != last_sequence);
+        last_sequence = detection.map(|d| d.sequence);
+        let tracked_face = face_tracker.step(new_detection.map(|d| d.rect));
+        let color = if detection.is_some_and(|d| d.fresh) {
+            color_green
+        } else {
+            color_red
         };
 
-        if let Some(face) = last_detection {
+        if let Some(face) = tracked_face {
             let skin_regions = skin::regions(face, bgr_buffer.size().unwrap());
             if let Some(rgb) = skin::mean_rgb(&bgr_buffer, &skin_regions).unwrap() {
                 sample_spectrogram.sample_and_hold(rgb);
