@@ -1,6 +1,7 @@
 //! Background sampler that feeds the pulse [`Pipeline`] at a fixed rate.
 
 use crate::pulse::{Pipeline, Reading, SAMPLING_RATE_HZ};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -27,7 +28,12 @@ struct Shared {
     reading: Mutex<Reading>,
     /// Display level of the latest pulse sample, from -1 to 1.
     pulse_level: Mutex<f64>,
+    /// Display levels of the last [`TRACE_LEN`] pulse samples, oldest first.
+    trace: Mutex<VecDeque<f64>>,
 }
+
+/// Number of pulse samples in the trace: 10 s at [`SAMPLING_RATE_HZ`].
+const TRACE_LEN: usize = 300;
 
 impl SampleSpectrogram {
     /// Starts the sampler thread.
@@ -39,6 +45,7 @@ impl SampleSpectrogram {
             column: Mutex::new(pipeline.column().to_vec()),
             reading: Mutex::new(pipeline.reading()),
             pulse_level: Mutex::new(0.0),
+            trace: Mutex::new(VecDeque::with_capacity(TRACE_LEN)),
         });
 
         thread::spawn({
@@ -69,6 +76,12 @@ impl SampleSpectrogram {
         *lock(&self.shared.pulse_level)
     }
 
+    /// Copies the display levels of the last 10 s of pulse samples into `trace`, oldest first.
+    pub fn copy_trace_into(&self, trace: &mut Vec<f64>) {
+        trace.clear();
+        trace.extend(lock(&self.shared.trace).iter());
+    }
+
     /// Returns the bins of the spectrum column that are in the pulse band.
     pub fn band(&self) -> Range<usize> {
         self.band.clone()
@@ -91,6 +104,7 @@ fn run_thread(mut pipeline: Pipeline, shared: &Shared) {
         let rgb = *lock(&shared.sample);
         let updated = pipeline.push(rgb);
         *lock(&shared.pulse_level) = pipeline.pulse_level();
+        push_trace(&shared.trace, pipeline.pulse_level());
         if updated {
             let mut column = lock(&shared.column);
             column.clear();
@@ -100,6 +114,16 @@ fn run_thread(mut pipeline: Pipeline, shared: &Shared) {
             *lock(&shared.reading) = pipeline.reading();
         }
     }
+}
+
+/// Appends `level` to `trace` and drops the oldest level at [`TRACE_LEN`].
+fn push_trace(trace: &Mutex<VecDeque<f64>>, level: f64) {
+    let mut trace = lock(trace);
+    if trace.len() == TRACE_LEN {
+        trace.pop_front();
+    }
+
+    trace.push_back(level);
 }
 
 /// Locks `mutex` and also accepts a poisoned lock.
