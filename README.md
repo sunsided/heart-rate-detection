@@ -24,6 +24,11 @@ of the 0.7–4 Hz pulse band at the bottom. The top-left corner shows:
   accepted at 0.5 or more.
 - `RMSSD`: heart rate variability. Experimental, see below.
 
+Press `p` to toggle the pulse view: the face flushes red with each heartbeat. The
+tint follows the filtered pulse signal scaled to its recent strength, so it shows
+the rhythm clearly, but it lags the real pulse by about 1.6 seconds (the POS window).
+Press `Esc` to quit.
+
 ### How it works
 
 The mean skin color is sampled at 30 Hz and run through the POS algorithm

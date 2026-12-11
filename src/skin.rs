@@ -75,7 +75,7 @@ fn to_pixels(length: i32, fraction: f64) -> i32 {
 }
 
 /// Clips `rect` to a frame of size `frame`, or returns `None` if no area stays.
-fn clip(rect: Rect, frame: Size) -> Option<Rect> {
+pub fn clip(rect: Rect, frame: Size) -> Option<Rect> {
     let left = rect.x.clamp(0, frame.width);
     let top = rect.y.clamp(0, frame.height);
     let right = rect.x.saturating_add(rect.width).clamp(0, frame.width);

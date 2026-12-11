@@ -13,7 +13,7 @@ use crate::pulse::Reading;
 use crate::sample_spectrogram::SampleSpectrogram;
 use colorgrad::Gradient;
 use nokhwa::utils::{ApiBackend, CameraIndex};
-use opencv::core::{Point, Rect, Scalar, Vec3b, CV_8UC3};
+use opencv::core::{add_weighted, Point, Rect, Scalar, Vec3b, CV_8UC3};
 use opencv::highgui::{imshow, wait_key};
 use opencv::imgproc::{put_text, rectangle, FONT_HERSHEY_SIMPLEX, LINE_AA};
 use opencv::prelude::*;
@@ -22,6 +22,12 @@ use std::sync;
 use std::time::{Duration, Instant};
 
 const KEY_CODE_ESCAPE: i32 = 27;
+
+/// Key that turns the pulse view on and off.
+const KEY_CODE_PULSE_VIEW: i32 = b'p' as i32;
+
+/// Largest share of red in the face tint of the pulse view, from 0 to 1.
+const PULSE_TINT_STRENGTH: f64 = 0.45;
 const CASCADE_XML_FILE: &str = "haarcascade_frontalface_alt.xml";
 
 const HISTOGRAM_WIDTH: i32 = 640;
@@ -76,6 +82,7 @@ fn main() {
     let color_green = Scalar::new(0.0, 255.0, 0.0, -1.0);
     let color_skin = Scalar::new(0.0, 255.0, 255.0, -1.0);
     let mut last_reading = Reading::default();
+    let mut pulse_view = false;
 
     while let Ok(FrameNotification::NewFrame { fps: _fps }) = new_frame_notification.recv() {
         let mut bgr_buffer = match camera.frame() {
@@ -99,6 +106,10 @@ fn main() {
             color_red
         };
 
+        if let (true, Some(face)) = (pulse_view, tracked_face) {
+            draw_pulse_tint(&mut bgr_buffer, face, sample_spectrogram.pulse_level()).unwrap();
+        }
+
         if let Some(face) = tracked_face {
             let skin_regions = skin::regions(face, bgr_buffer.size().unwrap());
             if let Some(rgb) = skin::mean_rgb(&bgr_buffer, &skin_regions).unwrap() {
@@ -118,7 +129,7 @@ fn main() {
             last_reading = reading;
         }
 
-        draw_reading(&mut bgr_buffer, reading).unwrap();
+        draw_reading(&mut bgr_buffer, reading, pulse_view).unwrap();
 
         update_spectrogram_display(
             &palette,
@@ -149,8 +160,10 @@ fn main() {
             display_delay = Instant::now();
 
             imshow("Image", &bgr_buffer).unwrap();
-            if let Ok(KEY_CODE_ESCAPE) = wait_key(1) {
-                break;
+            match wait_key(1) {
+                Ok(KEY_CODE_ESCAPE) => break,
+                Ok(KEY_CODE_PULSE_VIEW) => pulse_view = !pulse_view,
+                _ => {}
             }
         }
     }
@@ -285,7 +298,7 @@ fn camera_index_from_args() -> Option<CameraIndex> {
 /// # Errors
 ///
 /// Returns an [`opencv::Error`] when the text cannot be drawn.
-fn draw_reading(frame: &mut Mat, reading: Reading) -> Result<(), opencv::Error> {
+fn draw_reading(frame: &mut Mat, reading: Reading, pulse_view: bool) -> Result<(), opencv::Error> {
     let [bpm_line, hrv_line] = reading_lines(reading);
     let color = if reading.bpm.is_some() {
         Scalar::new(0.0, 255.0, 0.0, 0.0)
@@ -293,7 +306,12 @@ fn draw_reading(frame: &mut Mat, reading: Reading) -> Result<(), opencv::Error> 
         Scalar::new(160.0, 160.0, 160.0, 0.0)
     };
 
-    let lines = [(bpm_line, 0.8, 30), (hrv_line, 0.6, 58)];
+    let view_line = format!("[p] pulse view {}", if pulse_view { "on" } else { "off" });
+    let lines = [
+        (bpm_line, 0.8, 30),
+        (hrv_line, 0.6, 58),
+        (view_line, 0.5, 82),
+    ];
     for (text, scale, baseline) in lines {
         put_text(
             frame,
@@ -309,6 +327,36 @@ fn draw_reading(frame: &mut Mat, reading: Reading) -> Result<(), opencv::Error> 
     }
 
     Ok(())
+}
+
+/// Tints `face` in `frame` red, with a strength that follows the pulse `level` from -1 to 1.
+///
+/// Only the positive half of the pulse adds tint, so the face flushes with each beat.
+///
+/// # Errors
+///
+/// Returns an [`opencv::Error`] when the tint cannot be blended.
+fn draw_pulse_tint(frame: &mut Mat, face: Rect, level: f64) -> Result<(), opencv::Error> {
+    let strength = PULSE_TINT_STRENGTH * level.clamp(0.0, 1.0);
+    let Some(region) = skin::clip(face, frame.size()?).filter(|_| strength > 0.0) else {
+        return Ok(());
+    };
+
+    let mut face_pixels = Mat::roi_mut(frame, region)?;
+    let tint =
+        Mat::new_size_with_default(region.size(), CV_8UC3, Scalar::new(0.0, 0.0, 255.0, 0.0))?;
+    let mut blended = Mat::default();
+    add_weighted(
+        &face_pixels,
+        1.0 - strength,
+        &tint,
+        strength,
+        0.0,
+        &mut blended,
+        -1,
+    )?;
+
+    blended.copy_to(&mut face_pixels)
 }
 
 /// Formats `reading` as a heart rate line and an HRV line. Unknown values show as `--`.
