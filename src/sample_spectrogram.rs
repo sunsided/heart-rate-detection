@@ -1,4 +1,4 @@
-use ruststft::{WindowType, STFT};
+use ruststft::{Complex, Stft, Window};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,15 +15,16 @@ impl SampleSpectrogram {
     const SAMPLING_RATE: usize = 30;
 
     pub fn new() -> Self {
-        let window_type = WindowType::Hanning;
-        let window_size: usize = Self::STFT_WINDOW_SIZE;
-        let step_size: usize = Self::STFT_STEP_SIZE;
-        let stft = STFT::new(window_type, window_size, step_size);
+        let stft = Stft::builder()
+            .window(Window::hann(Self::STFT_WINDOW_SIZE))
+            .hop_size(Self::STFT_STEP_SIZE)
+            .build()
+            .expect("valid STFT configuration");
         let freqs = stft.freqs(Self::SAMPLING_RATE as _);
 
         let sample = Arc::new(Mutex::new(0.0));
 
-        let spectrogram_column: Vec<f64> = std::iter::repeat(0.).take(stft.output_size()).collect();
+        let spectrogram_column: Vec<f64> = std::iter::repeat(0.).take(stft.n_freqs()).collect();
 
         let spectrogram_column = Arc::new(Mutex::new(spectrogram_column));
 
@@ -60,14 +61,14 @@ impl SampleSpectrogram {
     }
 
     fn run_thread(
-        mut stft: STFT<f64>,
+        mut stft: Stft<f64>,
         sample: Arc<Mutex<f64>>,
         spectrogram_column: Arc<Mutex<Vec<f64>>>,
     ) {
-        let mut buffer: Vec<f64> = std::iter::repeat(0.).take(stft.output_size()).collect();
+        let mut buffer: Vec<Complex<f64>> = vec![Complex::default(); stft.n_freqs()];
 
         // pre-fill
-        stft.append_samples(&vec![0.0; Self::STFT_WINDOW_SIZE]);
+        stft.append(&vec![0.0; Self::STFT_WINDOW_SIZE]);
 
         let mut samples = [0.0];
         let sample_delay = Duration::from_secs_f64(1.0 / (Self::SAMPLING_RATE as f64));
@@ -86,11 +87,12 @@ impl SampleSpectrogram {
 
             let sample = sample.lock().unwrap();
             samples[0] = *sample;
-            stft.append_samples(&samples);
+            stft.append(&samples);
 
-            while stft.contains_enough_to_compute() {
-                stft.compute_column(&mut buffer[..]);
-                stft.move_to_next_column();
+            while stft.ready() {
+                stft.process_into(&mut buffer[..])
+                    .expect("buffer matches n_freqs and a frame is ready");
+                stft.step();
 
                 /*
                 // Normalize the spectrum.
@@ -102,8 +104,11 @@ impl SampleSpectrogram {
                 */
 
                 // Copy the data over.
+                // Log-magnitude clamped at zero, as ruststft 0.3's `compute_column` did.
                 let mut spectrogram_column = spectrogram_column.lock().unwrap();
-                spectrogram_column.copy_from_slice(&buffer);
+                for (dst, src) in spectrogram_column.iter_mut().zip(&buffer) {
+                    *dst = src.norm().log10().max(0.0);
+                }
             }
         }
     }
