@@ -39,12 +39,12 @@ const SIZE_ACCELERATION_VARIANCE: f64 = 0.001;
 
 /// Variance of the detected box center in pixels².
 ///
-/// The Haar detector jitters by approximately 10 pixels.
+/// The detector jitters by approximately 10 pixels.
 const CENTER_MEASUREMENT_VARIANCE: f64 = 100.0;
 
 /// Variance of the detected box size in pixels².
 ///
-/// The Haar box size changes by up to 20 % between detections of a still face.
+/// The detected box size changes by up to 20 % between detections of a still face.
 const SIZE_MEASUREMENT_VARIANCE: f64 = 400.0;
 
 /// Initial variance of each state after a reset.
@@ -69,10 +69,22 @@ const MAX_COAST_FRAMES: u32 = 15;
 /// thus does not move the box.
 const RESET_CONFIRMATIONS: u32 = 3;
 
-/// Tracks the face box from frame to frame.
+/// Face box and eye positions in frame pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FacePose {
+    /// The face box.
+    pub rect: Rect,
+    /// The right and the left eye as x and y. The right eye is on the image left.
+    pub eyes: [[f64; 2]; 2],
+}
+
+/// Number of filtered values: box center x and y, box width and height, and both eyes as x and y.
+const AXES: usize = 8;
+
+/// Tracks the face box and the eyes from frame to frame.
 pub struct FaceTracker {
-    /// One filter each for center x, center y, width and height. `None` before the first detection.
-    axes: Option<[Axis; 4]>,
+    /// One filter per value in the order of [`pose_values`]. `None` before the first detection.
+    axes: Option<[Axis; AXES]>,
     /// Number of frames since the last detection.
     coast_frames: u32,
     /// Number of non-overlapping detections in a row.
@@ -89,11 +101,11 @@ impl FaceTracker {
         }
     }
 
-    /// Advances the tracker by one camera frame and returns the box for this frame.
+    /// Advances the tracker by one camera frame and returns the pose for this frame.
     ///
     /// Give `detection` only for a detection that the tracker has not seen yet.
     /// Returns `None` until the first detection.
-    pub fn step(&mut self, detection: Option<Rect>) -> Option<Rect> {
+    pub fn step(&mut self, detection: Option<FacePose>) -> Option<FacePose> {
         self.predict();
         if let Some(detection) = detection {
             self.update(detection);
@@ -123,11 +135,11 @@ impl FaceTracker {
     ///
     /// A detection that does not overlap the box is ignored until
     /// [`RESET_CONFIRMATIONS`] of them arrive in a row.
-    fn update(&mut self, detection: Rect) {
-        let measured = axis_values(detection);
+    fn update(&mut self, detection: FacePose) {
+        let measured = pose_values(detection);
         let overlaps = self
             .estimate()
-            .is_some_and(|estimate| iou(estimate, detection) >= SNAP_IOU);
+            .is_some_and(|estimate| iou(estimate.rect, detection.rect) >= SNAP_IOU);
 
         if let (Some(axes), true) = (&mut self.axes, overlaps) {
             for (axis, value) in axes.iter_mut().zip(measured) {
@@ -147,11 +159,15 @@ impl FaceTracker {
         }
     }
 
-    /// Returns the current box in whole pixels, or `None` before the first detection.
-    fn estimate(&self) -> Option<Rect> {
-        let [cx, cy, width, height] = self.axes.as_ref()?.each_ref().map(Axis::position);
+    /// Returns the current pose, or `None` before the first detection.
+    fn estimate(&self) -> Option<FacePose> {
+        let [cx, cy, width, height, rx, ry, lx, ly] =
+            self.axes.as_ref()?.each_ref().map(Axis::position);
 
-        Some(to_rect(cx, cy, width, height))
+        Some(FacePose {
+            rect: to_rect(cx, cy, width, height),
+            eyes: [[rx, ry], [lx, ly]],
+        })
     }
 }
 
@@ -231,38 +247,42 @@ impl Axis {
     }
 }
 
-/// Makes the four axes at the measured center x, center y, width and height.
-fn start_axes([cx, cy, width, height]: [f64; 4]) -> [Axis; 4] {
-    [
-        Axis::new(
-            cx,
-            CENTER_ACCELERATION_VARIANCE,
-            CENTER_MEASUREMENT_VARIANCE,
-        ),
-        Axis::new(
-            cy,
-            CENTER_ACCELERATION_VARIANCE,
-            CENTER_MEASUREMENT_VARIANCE,
-        ),
-        Axis::new(width, SIZE_ACCELERATION_VARIANCE, SIZE_MEASUREMENT_VARIANCE),
-        Axis::new(
-            height,
-            SIZE_ACCELERATION_VARIANCE,
-            SIZE_MEASUREMENT_VARIANCE,
-        ),
-    ]
+/// Makes the axes at the measured values, in the order of [`pose_values`].
+///
+/// The eyes move with the face, so they use the noise model of the box center.
+fn start_axes(values: [f64; AXES]) -> [Axis; AXES] {
+    let mut index = 0;
+
+    values.map(|value| {
+        let is_size = index == 2 || index == 3;
+        index += 1;
+        if is_size {
+            Axis::new(value, SIZE_ACCELERATION_VARIANCE, SIZE_MEASUREMENT_VARIANCE)
+        } else {
+            Axis::new(
+                value,
+                CENTER_ACCELERATION_VARIANCE,
+                CENTER_MEASUREMENT_VARIANCE,
+            )
+        }
+    })
 }
 
-/// Returns the center x, center y, width and height of `rect` in pixels.
-fn axis_values(rect: Rect) -> [f64; 4] {
-    let width = f64::from(rect.width);
-    let height = f64::from(rect.height);
+/// Returns box center x, center y, width, height, right eye x and y, and left eye x and y.
+fn pose_values(pose: FacePose) -> [f64; AXES] {
+    let width = f64::from(pose.rect.width);
+    let height = f64::from(pose.rect.height);
+    let [[rx, ry], [lx, ly]] = pose.eyes;
 
     [
-        f64::from(rect.x) + width / 2.0,
-        f64::from(rect.y) + height / 2.0,
+        f64::from(pose.rect.x) + width / 2.0,
+        f64::from(pose.rect.y) + height / 2.0,
         width,
         height,
+        rx,
+        ry,
+        lx,
+        ly,
     ]
 }
 
@@ -301,6 +321,20 @@ fn iou(a: Rect, b: Rect) -> f64 {
 mod tests {
     use super::*;
 
+    /// Steps `tracker` with a pose whose eyes sit at fixed places in `detection`, and returns the box.
+    fn step_rect(tracker: &mut FaceTracker, detection: Option<Rect>) -> Option<Rect> {
+        let pose = detection.map(|rect| {
+            let eye_y = f64::from(rect.y) + 0.4 * f64::from(rect.height);
+            let eye_x = |share: f64| f64::from(rect.x) + share * f64::from(rect.width);
+            FacePose {
+                rect,
+                eyes: [[eye_x(0.3), eye_y], [eye_x(0.7), eye_y]],
+            }
+        });
+
+        tracker.step(pose).map(|pose| pose.rect)
+    }
+
     /// Number of frames between two detections in the simulation.
     const DETECTION_INTERVAL: i32 = 3;
 
@@ -329,9 +363,8 @@ mod tests {
                 rect
             });
             last_detection = detection.or(last_detection);
-            let estimate = tracker
-                .step(detection)
-                .expect("the first frame has a detection");
+            let estimate =
+                step_rect(&mut tracker, detection).expect("the first frame has a detection");
 
             if frame >= 30 {
                 let truth = f64::from(true_box(frame).x);
@@ -366,9 +399,8 @@ mod tests {
                     190 + size_noise,
                 )
             });
-            let estimate = tracker
-                .step(detection)
-                .expect("the first frame has a detection");
+            let estimate =
+                step_rect(&mut tracker, detection).expect("the first frame has a detection");
 
             if let Some(previous) = previous.filter(|_| frame >= 60) {
                 edge_moves += f64::from((estimate.x - previous.x).abs());
@@ -397,7 +429,7 @@ mod tests {
         for frame in 0..=90 {
             let detection = (frame % DETECTION_INTERVAL == 0)
                 .then(|| Rect::new(true_x(frame) + jitter(frame), 100, 150, 190));
-            estimate = tracker.step(detection);
+            estimate = step_rect(&mut tracker, detection);
         }
 
         let estimate = estimate.expect("the first frame has a detection");
@@ -415,18 +447,18 @@ mod tests {
     #[test]
     fn resets_only_on_a_confirmed_jump() {
         let mut tracker = FaceTracker::new();
-        tracker.step(Some(Rect::new(100, 100, 100, 100)));
+        step_rect(&mut tracker, Some(Rect::new(100, 100, 100, 100)));
 
         let jumped = Rect::new(400, 100, 100, 100);
         for _ in 1..RESET_CONFIRMATIONS {
-            let estimate = tracker.step(Some(jumped)).expect("a face is tracked");
+            let estimate = step_rect(&mut tracker, Some(jumped)).expect("a face is tracked");
             assert!(
                 estimate.x < 200,
                 "one false detection must not move the box: {estimate:?}"
             );
         }
 
-        let estimate = tracker.step(Some(jumped)).expect("a face is tracked");
+        let estimate = step_rect(&mut tracker, Some(jumped)).expect("a face is tracked");
         assert_eq!(estimate, jumped);
     }
 
@@ -434,13 +466,13 @@ mod tests {
     fn stops_after_losing_the_face() {
         let mut tracker = FaceTracker::new();
         for frame in 0..30 {
-            tracker.step(Some(true_box(frame)));
+            step_rect(&mut tracker, Some(true_box(frame)));
         }
 
-        let at_loss = tracker.step(None).expect("a face is tracked");
+        let at_loss = step_rect(&mut tracker, None).expect("a face is tracked");
         let mut later = at_loss;
         for _ in 0..100 {
-            later = tracker.step(None).expect("a face is tracked");
+            later = step_rect(&mut tracker, None).expect("a face is tracked");
         }
 
         let drift = (later.x - at_loss.x).abs();

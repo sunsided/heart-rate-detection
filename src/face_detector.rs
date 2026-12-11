@@ -1,14 +1,17 @@
-use opencv::core::{Rect, Size, Vector};
-use opencv::imgproc::{cvt_color, equalize_hist, resize, COLOR_BGR2GRAY, INTER_LINEAR};
-use opencv::objdetect::CascadeClassifier;
+//! Background face detection with [`YuNet`].
+
+use crate::face_tracker::FacePose;
+use crate::yunet::{Face, YuNet};
+use opencv::core::Rect;
 use opencv::prelude::*;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
+use tract_onnx::prelude::TractResult;
 
-/// Runs Haar cascade face detection on a background thread.
+/// Runs face detection on a background thread, one frame at a time.
 pub struct FaceDetector {
     /// The frame that waits for the next detection run. `None` while the thread works.
     image: Arc<Mutex<Option<Mat>>>,
@@ -19,198 +22,148 @@ pub struct FaceDetector {
 }
 
 /// The latest result of the face detector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Detection {
-    /// Face box in full-frame pixels.
-    pub rect: Rect,
+    /// Face box and eye positions in full-frame pixels.
+    pub pose: FacePose,
     /// `true` if the latest detection run found this face.
     ///
-    /// `false` if the latest run found no face, and `rect` is the previous face.
+    /// `false` if the latest run found no face, and `pose` is the previous face.
     pub fresh: bool,
-    /// Number of the detection run that found `rect`.
+    /// Number of the detection run that found `pose`.
     ///
     /// The number increases by 1 for each found face, so a changed number marks a new detection.
     pub sequence: u64,
 }
 
 impl FaceDetector {
-    // Reduced-size image dimensions for face detection
-    const SCALE_FACTOR: f64 = 0.5_f64;
-    const SCALE_FACTOR_INV: i32 = (1f64 / Self::SCALE_FACTOR) as i32;
-
-    // TODO: Refactor into function returning Result
-    pub fn new(xml_file: &PathBuf) -> Self {
-        let str = xml_file.to_str().unwrap();
-        let classifier = CascadeClassifier::new(str).unwrap();
+    /// Loads the `YuNet` model from `model_path` and starts the detection thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model cannot be loaded.
+    pub fn new(model_path: &Path) -> TractResult<Self> {
+        let model = YuNet::load(model_path)?;
         let image = Arc::new(Mutex::new(None));
         let need_new = Arc::new(AtomicBool::new(true));
         let face = Arc::new(Mutex::new(None));
 
         thread::spawn({
-            let image = image.clone();
-            let need_new = need_new.clone();
-            let face = face.clone();
-            move || Self::run_thread(need_new, image, classifier, face)
+            let image = Arc::clone(&image);
+            let need_new = Arc::clone(&need_new);
+            let face = Arc::clone(&face);
+            move || run_thread(&model, &need_new, &image, &face)
         });
 
-        Self {
+        Ok(Self {
             image,
             need_new,
             face,
-        }
+        })
     }
 
-    /// Provides a new frame.
+    /// Hands a BGR frame to the detection thread.
     ///
-    /// This will discard the current frame if the system has not calculated
-    /// a new face yet.
+    /// The frame is dropped if the thread still works on the previous frame.
     pub fn provide_image(&self, mat: &Mat) {
-        let need_new = self
+        let ready = self
             .need_new
             .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
-            .map_or_else(|e| e, |v| v);
-
-        if !need_new {
-            return;
+            .is_ok();
+        if ready {
+            *lock(&self.image) = Some(mat.clone());
         }
-
-        let mut image = self.image.lock().unwrap();
-        *image = Some(mat.clone())
     }
 
     /// Returns the latest detection, or `None` before the first face.
     pub fn face(&self) -> Option<Detection> {
-        let face = self.face.lock().unwrap();
-        *face
+        *lock(&self.face)
     }
+}
 
-    fn run_thread(
-        need_new: Arc<AtomicBool>,
-        image: Arc<Mutex<Option<Mat>>>,
-        mut classifier: CascadeClassifier,
-        detected_face: Arc<Mutex<Option<Detection>>>,
-    ) {
-        let mut latest: Option<Detection> = None;
+/// Detects faces in each handed-over frame and publishes the results.
+fn run_thread(
+    model: &YuNet,
+    need_new: &AtomicBool,
+    image: &Mutex<Option<Mat>>,
+    detected_face: &Mutex<Option<Detection>>,
+) {
+    let mut latest: Option<Detection> = None;
+    loop {
+        let frame = lock(image).take();
+        need_new.store(true, Ordering::Release);
 
-        loop {
-            let image = {
-                let mut image_guard = image.lock().unwrap();
-                image_guard.take()
-            };
-            need_new.store(true, Ordering::Release);
-
-            if let Some(image) = image {
-                let preprocessed = Self::preprocess_image(&image).unwrap();
-                let face = Self::detect_face(&mut classifier, preprocessed).unwrap();
-
-                latest = Self::next_detection(latest, face);
-                *detected_face.lock().unwrap() = latest;
+        if let Some(frame) = frame {
+            match detect(model, &frame) {
+                Ok(face) => {
+                    latest = next_detection(latest, face);
+                    *lock(detected_face) = latest;
+                }
+                Err(e) => eprintln!("Face detection failed: {e}"),
             }
-
-            // TODO: Sleep until a new image has arrived.
-            thread::sleep(Duration::from_millis(10));
         }
+
+        // TODO: Sleep until a new image has arrived.
+        thread::sleep(Duration::from_millis(10));
     }
+}
 
-    /// Returns the detection after a run that found `face`.
-    ///
-    /// Without a face, the previous detection stays and is marked as not fresh.
-    fn next_detection(previous: Option<Detection>, face: Option<Rect>) -> Option<Detection> {
-        let Some(rect) = face else {
-            return previous.map(|detection| Detection {
-                fresh: false,
-                ..detection
-            });
-        };
+/// Runs `YuNet` on a continuous 8-bit BGR `frame` and returns the face pose.
+///
+/// # Errors
+///
+/// Returns an error when the frame is not continuous 8-bit BGR, is larger
+/// than the model input, or when the model fails.
+fn detect(model: &YuNet, frame: &Mat) -> TractResult<Option<FacePose>> {
+    let width = usize::try_from(frame.cols())?;
+    let height = usize::try_from(frame.rows())?;
+    let bgr = frame.data_bytes()?;
 
-        let sequence = previous.map_or(0, |detection| detection.sequence.wrapping_add(1));
+    Ok(model.detect(bgr, width, height)?.map(to_pose))
+}
 
-        Some(Detection {
-            rect,
-            fresh: true,
-            sequence,
-        })
+/// Converts a `YuNet` face to a pose in whole-pixel box coordinates.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "YuNet boxes are within the 640 × 640 model input, so they fit in i32"
+)]
+fn to_pose(face: Face) -> FacePose {
+    let [right_eye, left_eye, ..] = face.landmarks;
+
+    FacePose {
+        rect: Rect::new(
+            face.x.round() as i32,
+            face.y.round() as i32,
+            face.width.round() as i32,
+            face.height.round() as i32,
+        ),
+        eyes: [right_eye, left_eye].map(|[x, y]| [f64::from(x), f64::from(y)]),
     }
+}
 
-    fn preprocess_image(frame: &Mat) -> Result<Mat, opencv::Error> {
-        let gray = Self::convert_to_grayscale(frame)?;
-        let reduced = Self::reduce_image_size(&gray, Self::SCALE_FACTOR)?;
-        Self::equalize_image(&reduced)
-    }
+/// Returns the detection after a run that found `face`.
+///
+/// Without a face, the previous detection stays and is marked as not fresh.
+fn next_detection(previous: Option<Detection>, face: Option<FacePose>) -> Option<Detection> {
+    let Some(pose) = face else {
+        return previous.map(|detection| Detection {
+            fresh: false,
+            ..detection
+        });
+    };
 
-    fn convert_to_grayscale(frame: &Mat) -> Result<Mat, opencv::Error> {
-        let mut gray = Mat::default();
-        cvt_color(frame, &mut gray, COLOR_BGR2GRAY, 0)?;
-        Ok(gray)
-    }
+    let sequence = previous.map_or(0, |detection| detection.sequence.wrapping_add(1));
 
-    fn reduce_image_size(image: &Mat, factor: f64) -> Result<Mat, opencv::Error> {
-        // Destination size is determined by scaling `factor`, not by target size.
-        const SIZE_AUTO: Size = Size {
-            width: 0,
-            height: 0,
-        };
-        let mut reduced = Mat::default();
-        resize(
-            image,
-            &mut reduced,
-            SIZE_AUTO,
-            factor, // fx
-            factor, // fy
-            INTER_LINEAR,
-        )?;
-        Ok(reduced)
-    }
+    Some(Detection {
+        pose,
+        fresh: true,
+        sequence,
+    })
+}
 
-    fn equalize_image(reduced: &Mat) -> Result<Mat, opencv::Error> {
-        let mut equalized = Mat::default();
-        equalize_hist(reduced, &mut equalized)?;
-        Ok(equalized)
-    }
-
-    fn detect_face(
-        classifier: &mut CascadeClassifier,
-        image: Mat,
-    ) -> Result<Option<Rect>, opencv::Error> {
-        const SCALE_FACTOR: f64 = 1.1;
-        const MIN_NEIGHBORS: i32 = 2;
-        const FLAGS: i32 = 0;
-        const MIN_FACE_SIZE: Size = Size {
-            width: 30,
-            height: 30,
-        };
-        const MAX_FACE_SIZE: Size = Size {
-            width: 0,
-            height: 0,
-        };
-
-        let mut faces = Vector::<Rect>::new();
-        classifier.detect_multi_scale(
-            &image,
-            &mut faces,
-            SCALE_FACTOR,
-            MIN_NEIGHBORS,
-            FLAGS,
-            MIN_FACE_SIZE,
-            MAX_FACE_SIZE,
-        )?;
-
-        if let Some(face) = faces.into_iter().next() {
-            // Trim the face width down a bit.
-            let scaled_width = ((face.width * Self::SCALE_FACTOR_INV) as f32 * 0.8) as _;
-            let width_delta = (face.width * Self::SCALE_FACTOR_INV) - scaled_width;
-            let half_width_delta = width_delta / 2;
-
-            let scaled_face = Rect {
-                x: face.x * Self::SCALE_FACTOR_INV + half_width_delta,
-                y: face.y * Self::SCALE_FACTOR_INV,
-                width: scaled_width,
-                height: face.height * Self::SCALE_FACTOR_INV,
-            };
-
-            Ok(Some(scaled_face))
-        } else {
-            Ok(None)
-        }
-    }
+/// Locks `mutex` and also accepts a poisoned lock.
+///
+/// The shared values are plain data that each write replaces in full.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

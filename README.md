@@ -31,6 +31,13 @@ Press `Esc` to quit.
 
 ### How it works
 
+Faces and eye positions come from [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
+(MIT license, see `models/face_detection_yunet.LICENSE`), run in pure Rust with
+[tract](https://github.com/sonos/tract). The skin regions are placed relative to the
+eyes, so they fit any face size and camera framing. Constant-velocity Kalman filters
+([minikalman](https://crates.io/crates/minikalman)) carry the face box and the eyes
+from one detection to the next.
+
 The mean skin color is sampled at 30 Hz and run through the POS algorithm
 (Wang et al., 2017), which cancels changes in brightness and keeps the color change
 caused by the pulse. The result is band-passed to 0.7–4 Hz and analyzed with a
