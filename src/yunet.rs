@@ -44,7 +44,7 @@ pub struct Face {
 
 /// The `YuNet` face detector.
 pub struct YuNet {
-    /// The model, ready to run on one 640 × 640 BGR image.
+    /// The model, ready to run on one 640 × 640 BGR tensor.
     model: Model,
 }
 
@@ -65,25 +65,25 @@ impl YuNet {
         Ok(Self { model })
     }
 
-    /// Finds the face with the highest score in a BGR image with 8 bits per channel.
+    /// Finds the face with the highest score in an RGB image with 8 bits per channel.
     ///
-    /// `bgr` holds `width × height × 3` bytes, row by row. Returns `Ok(None)`
+    /// `rgb` holds `width × height × 3` bytes, row by row. Returns `Ok(None)`
     /// when no face reaches the minimum score.
     ///
     /// # Errors
     ///
     /// Returns an error when the image is larger than [`INPUT_SIZE`], when
-    /// `bgr` has the wrong length, or when the model fails.
-    pub fn detect(&self, bgr: &[u8], width: usize, height: usize) -> TractResult<Option<Face>> {
-        if width > INPUT_SIZE || height > INPUT_SIZE || bgr.len() != width * height * 3 {
+    /// `rgb` has the wrong length, or when the model fails.
+    pub fn detect(&self, rgb: &[u8], width: usize, height: usize) -> TractResult<Option<Face>> {
+        if width > INPUT_SIZE || height > INPUT_SIZE || rgb.len() != width * height * 3 {
             return Err(TractError::msg(format!(
-                "expected a BGR image of at most {INPUT_SIZE} × {INPUT_SIZE} pixels"
+                "expected an RGB image of at most {INPUT_SIZE} × {INPUT_SIZE} pixels"
             )));
         }
 
         let outputs = self
             .model
-            .run(tvec!(input_tensor(bgr, width, height)?.into()))?;
+            .run(tvec!(input_tensor(rgb, width, height)?.into()))?;
         let mut best: Option<Face> = None;
         for (scale, &stride) in STRIDES.iter().enumerate() {
             let heads = Heads::from_outputs(&outputs, scale)?;
@@ -98,29 +98,31 @@ impl YuNet {
     }
 }
 
-/// Converts a BGR image into a zero-padded NCHW tensor with values from 0 to 255.
+/// Converts an RGB image into a zero-padded BGR NCHW tensor with values from 0 to 255.
 ///
-/// `bgr` holds exactly `width × height × 3` bytes, and both sizes are at most [`INPUT_SIZE`].
+/// The model expects the planes in blue, green, red order.
+///
+/// `rgb` holds exactly `width × height × 3` bytes, and both sizes are at most [`INPUT_SIZE`].
 ///
 /// # Errors
 ///
 /// Returns an error only if the tensor shape does not match its data, which the sizes above exclude.
-fn input_tensor(bgr: &[u8], width: usize, height: usize) -> TractResult<Tensor> {
+fn input_tensor(rgb: &[u8], width: usize, height: usize) -> TractResult<Tensor> {
     let plane = INPUT_SIZE * INPUT_SIZE;
     let mut values = vec![0.0_f32; 3 * plane];
     let (blue, rest) = values.split_at_mut(plane);
     let (green, red) = rest.split_at_mut(plane);
 
-    for (row, pixels) in bgr.chunks_exact(width * 3).take(height).enumerate() {
+    for (row, pixels) in rgb.chunks_exact(width * 3).take(height).enumerate() {
         let start = row * INPUT_SIZE;
         let channels = blue[start..start + width]
             .iter_mut()
             .zip(&mut green[start..start + width])
             .zip(&mut red[start..start + width]);
         for (((b, g), r), pixel) in channels.zip(pixels.as_chunks::<3>().0) {
-            *b = f32::from(pixel[0]);
+            *r = f32::from(pixel[0]);
             *g = f32::from(pixel[1]);
-            *r = f32::from(pixel[2]);
+            *b = f32::from(pixel[2]);
         }
     }
 
@@ -219,14 +221,14 @@ mod tests {
         let image = image::open("images/test.jpg")
             .expect("the test image loads")
             .to_rgb8();
-        let bgr: Vec<u8> = image
+        let rgb: Vec<u8> = image
             .rows()
             .flat_map(|row| row.take(640))
-            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
+            .flat_map(|pixel| pixel.0)
             .collect();
 
         let face = model
-            .detect(&bgr, 640, 480)
+            .detect(&rgb, 640, 480)
             .expect("the model runs")
             .expect("one face");
         println!("{face:?}");
@@ -241,5 +243,18 @@ mod tests {
         for eye in [right_eye, left_eye] {
             assert!((110.0..160.0).contains(&eye[1]), "eye height {eye:?}");
         }
+    }
+
+    #[test]
+    fn red_pixels_go_to_the_last_plane() {
+        let tensor = input_tensor(&[255, 0, 0], 1, 1).expect("valid shape");
+        let view = tensor.try_as_plain_ram().expect("a plain tensor");
+        let values = view.as_slice::<f32>().expect("f32 tensor");
+        let plane = INPUT_SIZE * INPUT_SIZE;
+
+        assert_eq!(
+            [values[0], values[plane], values[2 * plane]],
+            [0.0, 0.0, 255.0]
+        );
     }
 }

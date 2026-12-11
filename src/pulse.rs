@@ -53,6 +53,14 @@ const STFT_HOP: usize = 30;
 /// Number of samples in one POS window (1.6 s at [`SAMPLING_RATE_HZ`]).
 const POS_WINDOW_LEN: usize = 48;
 
+/// Returns the center frequency of spectrum bin `bin` in beats per minute.
+///
+/// The bins of [`Pipeline::column`] are 0.1 Hz (6 BPM) apart.
+#[must_use]
+pub fn bin_bpm(bin: usize) -> f64 {
+    stats::count_as_f64(bin) * SAMPLING_RATE_HZ * 60.0 / stats::count_as_f64(STFT_FRAME_LEN)
+}
+
 /// Lowest peak confidence at which the reading includes HRV.
 const HRV_MIN_CONFIDENCE: f64 = 0.6;
 

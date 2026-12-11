@@ -1,7 +1,7 @@
 //! Skin regions inside a face box and their mean color.
 
-use opencv::core::{mean, no_array, Rect, Size};
-use opencv::prelude::*;
+use crate::frame::Frame;
+use crate::geometry::{Rect, Size};
 
 /// Forehead region relative to the point between the eyes, in eye distances.
 ///
@@ -30,32 +30,37 @@ pub fn regions(eyes: [[f64; 2]; 2], frame: Size) -> Vec<Rect> {
         .collect()
 }
 
-/// Returns the area-weighted mean color of `regions` as RGB from 0 to 1.
+/// Returns the mean color of all pixels in `regions` as RGB from 0 to 1.
 ///
-/// `frame` is a BGR image with 8 bits per channel. Returns `None` when the
-/// regions have no area.
-///
-/// # Errors
-///
-/// Returns an [`opencv::Error`] when a region is not inside `frame`.
-pub fn mean_rgb(frame: &Mat, regions: &[Rect]) -> opencv::Result<Option<[f64; 3]>> {
-    let mut sums = [0.0; 3];
-    let mut total_area = 0.0;
-    for &region in regions {
-        let area = f64::from(region.area());
-        let bgr = mean(&Mat::roi(frame, region)?, &no_array())?;
+/// Regions that are not fully inside `frame` are skipped. Returns `None` when
+/// no pixel remains.
+pub fn mean_rgb(frame: &Frame, regions: &[Rect]) -> Option<[f64; 3]> {
+    let mut sums = [0_u64; 3];
+    let mut count = 0_u64;
+    for row in regions
+        .iter()
+        .filter_map(|&region| frame.rows(region))
+        .flatten()
+    {
+        for pixel in row.as_chunks::<3>().0 {
+            for (sum, &value) in sums.iter_mut().zip(pixel) {
+                *sum += u64::from(value);
+            }
+        }
 
-        sums[0] += bgr[2] * area;
-        sums[1] += bgr[1] * area;
-        sums[2] += bgr[0] * area;
-        total_area += area;
+        count += u64::try_from(row.len() / 3).expect("a row length fits in u64");
     }
 
-    if total_area <= 0.0 {
-        return Ok(None);
-    }
+    (count > 0).then(|| sums.map(|sum| to_f64(sum) / (to_f64(count) * 255.0)))
+}
 
-    Ok(Some(sums.map(|sum| sum / (total_area * 255.0))))
+/// Converts a pixel sum to `f64`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sums of 8-bit values over one frame stay far below 2^53, so f64 holds them exactly"
+)]
+fn to_f64(value: u64) -> f64 {
+    value as f64
 }
 
 /// Places `shape` (in eye distances) at `anchor`, scaled by `distance` pixels per eye distance.
@@ -105,6 +110,20 @@ mod tests {
                 "cheek below the eye, above the beard: {cheek:?}"
             );
         }
+    }
+
+    #[test]
+    fn mean_color_keeps_the_channel_order() {
+        let frame = Frame::new(4, 4, [200, 100, 50].repeat(16)).expect("16 pixels");
+
+        let rgb = mean_rgb(&frame, &[Rect::new(1, 1, 2, 2)]).expect("4 pixels");
+
+        let expected = [200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0];
+        assert!(
+            rgb.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-12),
+            "{rgb:?}"
+        );
+        assert_eq!(mean_rgb(&frame, &[Rect::new(3, 3, 2, 2)]), None);
     }
 
     #[test]

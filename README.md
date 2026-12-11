@@ -22,17 +22,29 @@ The recording has one row per camera frame: time in seconds, mean skin color
 (`r`, `g`, `b` from 0 to 1, empty without a face) and `face` (1 or 0). It is the raw
 input of the pulse pipeline, for offline analysis.
 
-The window shows the face box (green while the detection is fresh), the three skin
-regions used for sampling (forehead and the cheeks below the eyes, yellow), and the scrolling spectrum
-of the 0.7–4 Hz pulse band at the bottom. Above the spectrum, a green line shows the
-last 10 seconds of the pulse wave. Like an ECG trace, but it is the blood volume
-pulse (PPG), so each beat is a smooth wave, not a sharp spike. The top-left corner shows:
+The program is pure Rust: no OpenCV or other system libraries beyond the camera
+and graphics drivers. The window is built with [egui](https://github.com/emilk/egui).
 
-- `BPM`: the heart rate. It appears after about 14 seconds and stays `--` while the
-  spectral peak is weak.
-- `conf`: the share of band power in the strongest peak (0 to 1). A BPM is only
-  accepted at 0.5 or more.
-- `RMSSD`: heart rate variability. Experimental, see below.
+The window shows:
+
+- **Camera view:** the face box (green while the detection is fresh, amber while the
+  tracker only estimates it), the eye points and the three skin regions used for
+  sampling (forehead and the cheeks below the eyes, yellow).
+- **Heart rate panel** (right):
+  - `BPM`: the heart rate. It appears after about 14 seconds and stays `--` while the
+    spectral peak is weak.
+  - `confidence`: the share of band power in the strongest peak (0 to 1). A BPM is
+    only accepted at 0.5 or more.
+  - `RMSSD`: heart rate variability. Experimental, see below.
+  - The capture rate. It turns amber below 25 fps, which usually means the scene is
+    too dark for a reliable reading.
+- **Pulse wave** (bottom): the last 10 seconds of the filtered pulse. Like an ECG
+  trace, but it is the blood volume pulse (PPG), so each beat is a smooth wave, not a
+  sharp spike.
+- **Spectrum** (bottom): the 0.7–4 Hz pulse band over the last 30 seconds, with BPM
+  labels. A white mark on the right edge shows the current heart rate.
+
+The screenshot above is from the earlier OpenCV version.
 
 Press `p` to toggle the pulse view: the face flushes red with each heartbeat. The
 tint follows the filtered pulse signal scaled to its recent strength, so it shows

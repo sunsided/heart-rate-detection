@@ -17,12 +17,12 @@
 //!     reset --> output
 //! ```
 
+use crate::geometry::Rect;
 use minikalman::models::motion::constant_velocity;
 use minikalman::prelude::*;
 use minikalman::regular::builder::{
     KalmanFilterBuilder, KalmanFilterObservationType, KalmanFilterType,
 };
-use opencv::core::Rect;
 
 /// Time step of the motion model: one camera frame.
 ///

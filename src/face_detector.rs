@@ -1,10 +1,11 @@
 //! Background face detection with [`YuNet`].
 
 use crate::face_tracker::FacePose;
+use crate::frame::Frame;
+use crate::geometry::Rect;
 use crate::yunet::{Face, YuNet, INPUT_SIZE};
-use opencv::core::{Rect, Size};
-use opencv::imgproc::{resize, INTER_AREA};
-use opencv::prelude::*;
+use image::imageops::{self, FilterType};
+use image::RgbImage;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +16,7 @@ use tract_onnx::prelude::TractResult;
 /// Runs face detection on a background thread, one frame at a time.
 pub struct FaceDetector {
     /// The frame that waits for the next detection run. `None` while the thread works.
-    image: Arc<Mutex<Option<Mat>>>,
+    image: Arc<Mutex<Option<Arc<Frame>>>>,
     /// `true` when the thread is ready for a new frame.
     need_new: Arc<AtomicBool>,
     /// The latest detection. `None` before the first face.
@@ -63,16 +64,16 @@ impl FaceDetector {
         })
     }
 
-    /// Hands a BGR frame to the detection thread.
+    /// Hands a frame to the detection thread.
     ///
     /// The frame is dropped if the thread still works on the previous frame.
-    pub fn provide_image(&self, mat: &Mat) {
+    pub fn provide_image(&self, frame: &Arc<Frame>) {
         let ready = self
             .need_new
             .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
             .is_ok();
         if ready {
-            *lock(&self.image) = Some(mat.clone());
+            *lock(&self.image) = Some(Arc::clone(frame));
         }
     }
 
@@ -86,7 +87,7 @@ impl FaceDetector {
 fn run_thread(
     model: &YuNet,
     need_new: &AtomicBool,
-    image: &Mutex<Option<Mat>>,
+    image: &Mutex<Option<Arc<Frame>>>,
     detected_face: &Mutex<Option<Detection>>,
 ) {
     let mut latest: Option<Detection> = None;
@@ -109,47 +110,67 @@ fn run_thread(
     }
 }
 
-/// Runs `YuNet` on a continuous 8-bit BGR `frame` and returns the face pose in frame pixels.
+/// Runs `YuNet` on `frame` and returns the face pose in frame pixels.
 ///
 /// A frame larger than the model input is scaled down to fit, and the pose is
 /// scaled back up to frame pixels.
 ///
 /// # Errors
 ///
-/// Returns an error when the frame is not continuous 8-bit BGR, or when the
-/// scaling or the model fails.
-fn detect(model: &YuNet, frame: &Mat) -> TractResult<Option<FacePose>> {
-    let scale = fit_scale(frame.cols(), frame.rows());
-    let scaled;
-    let input = if scale < 1.0 {
-        let mut resized = Mat::default();
-        resize(
-            frame,
-            &mut resized,
-            Size::default(),
-            scale,
-            scale,
-            INTER_AREA,
-        )?;
-        scaled = resized;
-        &scaled
+/// Returns an error when the model fails.
+fn detect(model: &YuNet, frame: &Frame) -> TractResult<Option<FacePose>> {
+    let scale = fit_scale(frame.width(), frame.height());
+    let face = if scale < 1.0 {
+        let scaled = scale_down(frame, scale)?;
+        let (width, height) = scaled.dimensions();
+        model.detect(
+            scaled.as_raw(),
+            usize::try_from(width)?,
+            usize::try_from(height)?,
+        )?
     } else {
-        frame
+        model.detect(frame.rgb(), frame.width(), frame.height())?
     };
 
-    let width = usize::try_from(input.cols())?;
-    let height = usize::try_from(input.rows())?;
-    let face = model.detect(input.data_bytes()?, width, height)?;
-
     Ok(face.map(|face| to_pose(face, scale)))
+}
+
+/// Scales `frame` by `scale` (below 1) with a box-like filter.
+///
+/// # Errors
+///
+/// Returns an error when the frame size does not fit in `u32`.
+fn scale_down(frame: &Frame, scale: f64) -> TractResult<RgbImage> {
+    let width = u32::try_from(frame.width())?;
+    let height = u32::try_from(frame.height())?;
+    let image = RgbImage::from_raw(width, height, frame.rgb().to_vec())
+        .ok_or_else(|| tract_onnx::prelude::TractError::msg("frame size mismatch"))?;
+
+    Ok(imageops::resize(
+        &image,
+        scaled_side(width, scale),
+        scaled_side(height, scale),
+        FilterType::Triangle,
+    ))
+}
+
+/// Returns `side` pixels scaled by `scale`, at least 1.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "scale is in (0, 1], so the result is in 1..=side and fits in u32"
+)]
+fn scaled_side(side: u32, scale: f64) -> u32 {
+    ((f64::from(side) * scale).round() as u32).max(1)
 }
 
 /// Returns the factor that scales a frame of `width × height` pixels to fit the model input.
 ///
 /// The factor is 1 for frames that already fit.
-fn fit_scale(width: i32, height: i32) -> f64 {
+fn fit_scale(width: usize, height: usize) -> f64 {
+    let largest = width.max(height).max(1);
+    let largest = f64::from(u32::try_from(largest).unwrap_or(u32::MAX));
     let limit = f64::from(u16::try_from(INPUT_SIZE).expect("640 fits in u16"));
-    let largest = f64::from(width.max(height).max(1));
 
     (limit / largest).min(1.0)
 }
