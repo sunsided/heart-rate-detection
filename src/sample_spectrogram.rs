@@ -25,6 +25,8 @@ struct Shared {
     column: Mutex<Vec<f64>>,
     /// Reading after the latest spectrum.
     reading: Mutex<Reading>,
+    /// Display level of the latest pulse sample, from -1 to 1.
+    pulse_level: Mutex<f64>,
 }
 
 impl SampleSpectrogram {
@@ -36,6 +38,7 @@ impl SampleSpectrogram {
             sample: Mutex::new([0.0; 3]),
             column: Mutex::new(pipeline.column().to_vec()),
             reading: Mutex::new(pipeline.reading()),
+            pulse_level: Mutex::new(0.0),
         });
 
         thread::spawn({
@@ -61,6 +64,11 @@ impl SampleSpectrogram {
         *lock(&self.shared.reading)
     }
 
+    /// Returns the display level of the latest pulse sample, from -1 to 1.
+    pub fn pulse_level(&self) -> f64 {
+        *lock(&self.shared.pulse_level)
+    }
+
     /// Returns the bins of the spectrum column that are in the pulse band.
     pub fn band(&self) -> Range<usize> {
         self.band.clone()
@@ -81,7 +89,9 @@ fn run_thread(mut pipeline: Pipeline, shared: &Shared) {
         }
 
         let rgb = *lock(&shared.sample);
-        if pipeline.push(rgb) {
+        let updated = pipeline.push(rgb);
+        *lock(&shared.pulse_level) = pipeline.pulse_level();
+        if updated {
             let mut column = lock(&shared.column);
             column.clear();
             column.extend_from_slice(pipeline.column());

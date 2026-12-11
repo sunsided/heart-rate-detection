@@ -20,6 +20,7 @@
 
 mod beats;
 mod filter;
+mod level;
 mod peak;
 mod pos;
 mod stats;
@@ -27,6 +28,7 @@ mod tracker;
 
 use beats::BeatDetector;
 use filter::Bandpass;
+use level::Level;
 use peak::Peak;
 use pos::Pos;
 use ruststft::{Complex, Stft, Window};
@@ -94,6 +96,10 @@ pub struct Pipeline {
     tracker: BpmTracker,
     /// Finds single beats for HRV.
     beats: BeatDetector,
+    /// Scales the filtered pulse to a display level.
+    level: Level,
+    /// Display level of the latest filtered pulse sample, from -1 to 1.
+    pulse_level: f64,
     /// The reading after the latest spectrum.
     reading: Reading,
 }
@@ -125,6 +131,8 @@ impl Pipeline {
             band,
             tracker: BpmTracker::default(),
             beats: BeatDetector::new(SAMPLING_RATE_HZ),
+            level: Level::new(SAMPLING_RATE_HZ),
+            pulse_level: 0.0,
             reading: Reading::default(),
         }
     }
@@ -139,6 +147,7 @@ impl Pipeline {
         };
 
         let filtered = self.bandpass.process(pulse);
+        self.pulse_level = self.level.push(filtered);
         self.beats.push(filtered, self.tracker.bpm());
         self.stft.append(&[filtered]);
 
@@ -161,6 +170,15 @@ impl Pipeline {
     #[must_use]
     pub fn band(&self) -> Range<usize> {
         self.band.clone()
+    }
+
+    /// Returns the display level of the latest pulse sample, from -1 to 1.
+    ///
+    /// The level is scaled to the recent pulse strength. It lags the real
+    /// pulse by the POS window of 1.6 s.
+    #[must_use]
+    pub fn pulse_level(&self) -> f64 {
+        self.pulse_level
     }
 
     /// Returns the reading after the latest spectrum.
