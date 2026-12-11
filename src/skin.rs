@@ -3,27 +3,30 @@
 use opencv::core::{mean, no_array, Rect, Size};
 use opencv::prelude::*;
 
-/// Skin regions as fractions of the face box: x, y, width and height.
+/// Forehead region relative to the point between the eyes, in eye distances.
 ///
-/// The regions are the forehead and the upper cheeks below the eyes. These
-/// areas have little hair, few edges and a strong pulse signal. The Haar face
-/// box starts near the middle of the forehead, so the forehead region starts
-/// above the box (negative y). The eyes are at approximately 36 % of the box
-/// height and a beard can start a little above 55 %, so the cheek regions are
-/// from 40 % to 54 %.
-const REGIONS: [[f64; 4]; 3] = [
-    [0.20, -0.20, 0.60, 0.42],
-    [0.12, 0.40, 0.26, 0.14],
-    [0.62, 0.40, 0.26, 0.14],
-];
+/// The values are the x offset of the left edge, the y offset of the top edge
+/// (negative is up), the width and the height. The region ends above the eyebrows.
+const FOREHEAD: [f64; 4] = [-0.5, -1.1, 1.0, 0.65];
 
-/// Returns the skin regions of `face`, clipped to a frame of size `frame`.
+/// Cheek region relative to each eye, in eye distances, in the order of [`FOREHEAD`].
 ///
-/// The result does not include regions that are fully outside the frame.
-pub fn regions(face: Rect, frame: Size) -> Vec<Rect> {
-    REGIONS
+/// The region is below the eye and above the nose tip, where a beard rarely grows.
+const CHEEK: [f64; 4] = [-0.25, 0.35, 0.5, 0.3];
+
+/// Returns the forehead and cheek regions for the right and left eye positions `eyes`.
+///
+/// The region sizes scale with the eye distance, so they fit any face size.
+/// The result does not include regions that are fully outside a frame of size `frame`.
+pub fn regions(eyes: [[f64; 2]; 2], frame: Size) -> Vec<Rect> {
+    let [[rx, ry], [lx, ly]] = eyes;
+    let distance = (lx - rx).hypot(ly - ry);
+    let between = [f64::midpoint(rx, lx), f64::midpoint(ry, ly)];
+
+    // shortcut: the regions are axis-aligned and ignore head roll; rotate them with the eye line if tilted heads matter.
+    [(between, FOREHEAD), ([rx, ry], CHEEK), ([lx, ly], CHEEK)]
         .iter()
-        .filter_map(|&fractions| clip(scale(face, fractions), frame))
+        .filter_map(|&(anchor, shape)| clip(place(anchor, shape, distance), frame))
         .collect()
 }
 
@@ -55,23 +58,18 @@ pub fn mean_rgb(frame: &Mat, regions: &[Rect]) -> opencv::Result<Option<[f64; 3]
     Ok(Some(sums.map(|sum| sum / (total_area * 255.0))))
 }
 
-/// Returns the part of `face` that `fractions` (x, y, width, height) selects.
-fn scale(face: Rect, [x, y, width, height]: [f64; 4]) -> Rect {
-    Rect::new(
-        face.x.saturating_add(to_pixels(face.width, x)),
-        face.y.saturating_add(to_pixels(face.height, y)),
-        to_pixels(face.width, width),
-        to_pixels(face.height, height),
-    )
-}
-
-/// Returns `fraction` of `length` in whole pixels.
+/// Places `shape` (in eye distances) at `anchor`, scaled by `distance` pixels per eye distance.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "fraction is from -1 to 1, so the result is within +-length and fits in i32"
+    reason = "anchor and distance come from landmarks inside the frame, so the pixels fit in i32"
 )]
-fn to_pixels(length: i32, fraction: f64) -> i32 {
-    (f64::from(length) * fraction).round() as i32
+fn place(anchor: [f64; 2], [x, y, width, height]: [f64; 4], distance: f64) -> Rect {
+    Rect::new(
+        (anchor[0] + x * distance).round() as i32,
+        (anchor[1] + y * distance).round() as i32,
+        (width * distance).round() as i32,
+        (height * distance).round() as i32,
+    )
 }
 
 /// Clips `rect` to a frame of size `frame`, or returns `None` if no area stays.
@@ -88,27 +86,34 @@ pub fn clip(rect: Rect, frame: Size) -> Option<Rect> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn regions_stay_inside_the_face_and_the_forehead() {
-        let face = Rect::new(100, 50, 200, 240);
-        let frame = Size::new(640, 480);
-        let forehead_top = face.y - to_pixels(face.height, 0.20);
+    /// Eye positions that `YuNet` finds in `images/test.jpg`.
+    const TEST_EYES: [[f64; 2]; 2] = [[278.0, 144.0], [372.0, 145.0]];
 
-        let regions = regions(face, frame);
+    #[test]
+    fn regions_avoid_eyes_and_brows() {
+        let regions = regions(TEST_EYES, Size::new(640, 480));
 
         assert_eq!(regions.len(), 3);
-        for region in regions {
-            assert!(region.x >= face.x && region.x + region.width <= face.x + face.width);
-            assert!(region.y >= forehead_top && region.y + region.height <= face.y + face.height);
+        let [forehead, right_cheek, left_cheek] = [regions[0], regions[1], regions[2]];
+        assert!(
+            forehead.y + forehead.height < 110,
+            "forehead ends above the brows: {forehead:?}"
+        );
+        for cheek in [right_cheek, left_cheek] {
+            assert!(
+                cheek.y > 170 && cheek.y + cheek.height <= 210,
+                "cheek below the eye, above the beard: {cheek:?}"
+            );
         }
     }
 
     #[test]
     fn regions_clip_to_the_frame() {
-        let face = Rect::new(500, 300, 200, 240);
         let frame = Size::new(640, 480);
+        let eyes = [[560.0, 30.0], [630.0, 30.0]];
 
-        for region in regions(face, frame) {
+        for region in regions(eyes, frame) {
+            assert!(region.x >= 0 && region.y >= 0, "{region:?}");
             assert!(region.x + region.width <= frame.width, "{region:?}");
             assert!(region.y + region.height <= frame.height, "{region:?}");
         }

@@ -5,6 +5,7 @@ mod fps_counter;
 mod pulse;
 mod sample_spectrogram;
 mod skin;
+mod yunet;
 
 use crate::camera::{CameraCapture, FrameNotification};
 use crate::face_detector::FaceDetector;
@@ -17,7 +18,7 @@ use opencv::core::{add_weighted, Point, Rect, Scalar, Vec3b, CV_8UC3};
 use opencv::highgui::{imshow, wait_key};
 use opencv::imgproc::{put_text, rectangle, FONT_HERSHEY_SIMPLEX, LINE_AA};
 use opencv::prelude::*;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,8 @@ const KEY_CODE_PULSE_VIEW: i32 = b'p' as i32;
 
 /// Largest share of red in the face tint of the pulse view, from 0 to 1.
 const PULSE_TINT_STRENGTH: f64 = 0.45;
-const CASCADE_XML_FILE: &str = "haarcascade_frontalface_alt.xml";
+/// The YuNet face detection model, relative to the working directory.
+const FACE_MODEL_FILE: &str = "models/face_detection_yunet_2023mar.onnx";
 
 const HISTOGRAM_WIDTH: i32 = 640;
 const HISTOGRAM_HEIGHT: i32 = 100;
@@ -44,7 +46,13 @@ fn main() {
     };
 
     let palette = colorgrad::turbo();
-    let face_detector = FaceDetector::new(&PathBuf::from(CASCADE_XML_FILE));
+    let face_detector = match FaceDetector::new(Path::new(FACE_MODEL_FILE)) {
+        Ok(detector) => detector,
+        Err(e) => {
+            eprintln!("Cannot load the face model {FACE_MODEL_FILE}: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let sample_spectrogram = SampleSpectrogram::new();
     let band = sample_spectrogram.band();
@@ -99,7 +107,7 @@ fn main() {
         let detection = face_detector.face();
         let new_detection = detection.filter(|d| Some(d.sequence) != last_sequence);
         last_sequence = detection.map(|d| d.sequence);
-        let tracked_face = face_tracker.step(new_detection.map(|d| d.rect));
+        let tracked_face = face_tracker.step(new_detection.map(|d| d.pose));
         let color = if detection.is_some_and(|d| d.fresh) {
             color_green
         } else {
@@ -107,16 +115,16 @@ fn main() {
         };
 
         if let (true, Some(face)) = (pulse_view, tracked_face) {
-            draw_pulse_tint(&mut bgr_buffer, face, sample_spectrogram.pulse_level()).unwrap();
+            draw_pulse_tint(&mut bgr_buffer, face.rect, sample_spectrogram.pulse_level()).unwrap();
         }
 
         if let Some(face) = tracked_face {
-            let skin_regions = skin::regions(face, bgr_buffer.size().unwrap());
+            let skin_regions = skin::regions(face.eyes, bgr_buffer.size().unwrap());
             if let Some(rgb) = skin::mean_rgb(&bgr_buffer, &skin_regions).unwrap() {
                 sample_spectrogram.sample_and_hold(rgb);
             }
 
-            draw_box_around_face(&mut bgr_buffer, face, &color).unwrap();
+            draw_box_around_face(&mut bgr_buffer, face.rect, &color).unwrap();
             for &region in &skin_regions {
                 draw_box_around_face(&mut bgr_buffer, region, &color_skin).unwrap();
             }
