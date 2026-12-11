@@ -2,9 +2,39 @@
 
 An experiment in measuring heart beat rates by observing color channel variations over time.
 
-Not working yet.
+The heart rate (BPM) works on a live camera. Heart rate variability (RMSSD) is shown but
+not usable yet, see [#6](https://github.com/sunsided/heart-rate-detection/issues/6).
 
-![](images/test.jpg)
+![Live view: face box, skin regions, heart rate overlay and the pulse-band spectrogram](images/screenshot.png)
+
+## Usage
+
+```shell
+cargo run -- --list   # show available cameras and their indices
+cargo run -- 2        # use camera 2 (defaults to 0)
+```
+
+The window shows the face box (green while the detection is fresh), the three skin
+regions used for sampling (forehead and the cheeks below the eyes, yellow), and the scrolling spectrum
+of the 0.7–4 Hz pulse band at the bottom. The top-left corner shows:
+
+- `BPM`: the heart rate. It appears after about 14 seconds and stays `--` while the
+  spectral peak is weak.
+- `conf`: the share of band power in the strongest peak (0 to 1). A BPM is only
+  accepted at 0.5 or more.
+- `RMSSD`: heart rate variability. Experimental, see below.
+
+### How it works
+
+The mean skin color is sampled at 30 Hz and run through the POS algorithm
+(Wang et al., 2017), which cancels changes in brightness and keeps the color change
+caused by the pulse. The result is band-passed to 0.7–4 Hz and analyzed with a
+10-second STFT. The strongest spectral peak, refined with parabolic interpolation and
+median-filtered over 5 seconds, gives the BPM.
+
+RMSSD comes from individual peaks of the filtered signal. Each beat time can be off by
+up to one 33 ms sample, which is as large as typical adult RMSSD values, so treat the
+number as experimental.
 
 ## Interbeat Interval (IBI) and Heart Rate Variability (HRV)
 

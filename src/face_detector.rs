@@ -1,26 +1,42 @@
-use opencv::core::{Rect, Size};
+use opencv::core::{Rect, Size, Vector};
 use opencv::imgproc::{cvt_color, equalize_hist, resize, COLOR_BGR2GRAY, INTER_LINEAR};
 use opencv::objdetect::CascadeClassifier;
 use opencv::prelude::*;
-use opencv::types::VectorOfRect;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// Runs Haar cascade face detection on a background thread.
 pub struct FaceDetector {
+    /// The frame that waits for the next detection run. `None` while the thread works.
     image: Arc<Mutex<Option<Mat>>>,
+    /// `true` when the thread is ready for a new frame.
     need_new: Arc<AtomicBool>,
-    face: Arc<Mutex<Option<(bool, Rect)>>>,
+    /// The latest detection. `None` before the first face.
+    face: Arc<Mutex<Option<Detection>>>,
+}
+
+/// The latest result of the face detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detection {
+    /// Face box in full-frame pixels.
+    pub rect: Rect,
+    /// `true` if the latest detection run found this face.
+    ///
+    /// `false` if the latest run found no face, and `rect` is the previous face.
+    pub fresh: bool,
+    /// Number of the detection run that found `rect`.
+    ///
+    /// The number increases by 1 for each found face, so a changed number marks a new detection.
+    pub sequence: u64,
 }
 
 impl FaceDetector {
     // Reduced-size image dimensions for face detection
     const SCALE_FACTOR: f64 = 0.5_f64;
     const SCALE_FACTOR_INV: i32 = (1f64 / Self::SCALE_FACTOR) as i32;
-
-    const IOU_THRESHOLD: f32 = 0.8;
 
     // TODO: Refactor into function returning Result
     pub fn new(xml_file: &PathBuf) -> Self {
@@ -62,8 +78,8 @@ impl FaceDetector {
         *image = Some(mat.clone())
     }
 
-    /// Obtains the current face prediction.
-    pub fn face(&self) -> Option<(bool, Rect)> {
+    /// Returns the latest detection, or `None` before the first face.
+    pub fn face(&self) -> Option<Detection> {
         let face = self.face.lock().unwrap();
         *face
     }
@@ -72,9 +88,9 @@ impl FaceDetector {
         need_new: Arc<AtomicBool>,
         image: Arc<Mutex<Option<Mat>>>,
         mut classifier: CascadeClassifier,
-        detected_face: Arc<Mutex<Option<(bool, Rect)>>>,
+        detected_face: Arc<Mutex<Option<Detection>>>,
     ) {
-        let mut last_detection = None;
+        let mut latest: Option<Detection> = None;
 
         loop {
             let image = {
@@ -87,37 +103,33 @@ impl FaceDetector {
                 let preprocessed = Self::preprocess_image(&image).unwrap();
                 let face = Self::detect_face(&mut classifier, preprocessed).unwrap();
 
-                if let Some(mut region) = face {
-                    // Debounce detections.
-                    let previous = match last_detection {
-                        None => {
-                            last_detection = Some(region);
-                            region
-                        }
-                        Some(previous) => previous,
-                    };
-
-                    let iou = Self::calculate_iou(&region, &previous);
-                    if iou < Self::IOU_THRESHOLD {
-                        last_detection = Some(region);
-                    } else {
-                        // Ensure wee use the debounced value.
-                        region = previous;
-                    }
-
-                    // Update detected face.
-                    let mut detected_face = detected_face.lock().unwrap();
-                    *detected_face = Some((true, region));
-                } else {
-                    // Mark detected face as stale.
-                    let mut detected_face = detected_face.lock().unwrap();
-                    *detected_face = last_detection.map(|face| (false, face));
-                }
+                latest = Self::next_detection(latest, face);
+                *detected_face.lock().unwrap() = latest;
             }
 
             // TODO: Sleep until a new image has arrived.
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Returns the detection after a run that found `face`.
+    ///
+    /// Without a face, the previous detection stays and is marked as not fresh.
+    fn next_detection(previous: Option<Detection>, face: Option<Rect>) -> Option<Detection> {
+        let Some(rect) = face else {
+            return previous.map(|detection| Detection {
+                fresh: false,
+                ..detection
+            });
+        };
+
+        let sequence = previous.map_or(0, |detection| detection.sequence.wrapping_add(1));
+
+        Some(Detection {
+            rect,
+            fresh: true,
+            sequence,
+        })
     }
 
     fn preprocess_image(frame: &Mat) -> Result<Mat, opencv::Error> {
@@ -172,7 +184,7 @@ impl FaceDetector {
             height: 0,
         };
 
-        let mut faces = VectorOfRect::new();
+        let mut faces = Vector::<Rect>::new();
         classifier.detect_multi_scale(
             &image,
             &mut faces,
@@ -200,23 +212,5 @@ impl FaceDetector {
         } else {
             Ok(None)
         }
-    }
-
-    fn calculate_iou(r1: &Rect, r2: &Rect) -> f32 {
-        let x_overlap = f32::max(
-            0.0,
-            f32::min((r1.x + r1.width) as f32, (r2.x + r2.width) as f32)
-                - f32::max(r1.x as f32, r2.x as f32),
-        );
-        let y_overlap = f32::max(
-            0.0,
-            f32::min((r1.y + r1.height) as f32, (r2.y + r2.height) as f32)
-                - f32::max(r1.y as f32, r2.y as f32),
-        );
-        let intersection_area = x_overlap * y_overlap;
-        let union_area = r1.width as f32 * r1.height as f32 + r2.width as f32 * r2.height as f32
-            - intersection_area;
-
-        intersection_area / union_area
     }
 }

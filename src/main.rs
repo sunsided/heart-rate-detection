@@ -1,19 +1,22 @@
 mod camera;
 mod face_detector;
+mod face_tracker;
 mod fps_counter;
+mod pulse;
 mod sample_spectrogram;
+mod skin;
 
 use crate::camera::{CameraCapture, FrameNotification};
 use crate::face_detector::FaceDetector;
+use crate::face_tracker::FaceTracker;
+use crate::pulse::Reading;
 use crate::sample_spectrogram::SampleSpectrogram;
 use colorgrad::Gradient;
-use nokhwa::utils::CameraIndex;
-use opencv::core::{mean, no_array, Rect, Scalar, Vec3b, CV_8UC3};
+use nokhwa::utils::{ApiBackend, CameraIndex};
+use opencv::core::{Point, Rect, Scalar, Vec3b, CV_8UC3};
 use opencv::highgui::{imshow, wait_key};
-use opencv::imgproc::{rectangle, FILLED, LINE_4};
+use opencv::imgproc::{put_text, rectangle, FONT_HERSHEY_SIMPLEX, LINE_AA};
 use opencv::prelude::*;
-use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync;
 use std::time::{Duration, Instant};
@@ -24,27 +27,25 @@ const CASCADE_XML_FILE: &str = "haarcascade_frontalface_alt.xml";
 const HISTOGRAM_WIDTH: i32 = 640;
 const HISTOGRAM_HEIGHT: i32 = 100;
 
-const MIN_IBI_FREQ: f64 = 0.5;
-const MAX_IBI_FREQ: f64 = 1.5;
-
 // TODO: Impractical but fun: Use optical flow to adjust the detected face until the next guess comes in.
 
 // TODO: Heart Rate Variability (~55 to ~105 ms variability for teenagers, ~25 to ~45 for older people)
 // TODO: Interbeat Interval (IBI)
 
 fn main() {
+    let Some(index) = camera_index_from_args() else {
+        return;
+    };
+
     let palette = colorgrad::turbo();
     let face_detector = FaceDetector::new(&PathBuf::from(CASCADE_XML_FILE));
 
     let sample_spectrogram = SampleSpectrogram::new();
-    let frequencies = sample_spectrogram.frequencies();
-
-    let min_idx = frequencies.iter().position(|&v| v >= MIN_IBI_FREQ).unwrap();
-    let max_idx = frequencies.iter().position(|&v| v >= MAX_IBI_FREQ).unwrap();
+    let band = sample_spectrogram.band();
+    let (min_idx, max_idx) = (band.start, band.end);
 
     let (notify_sender, new_frame_notification) = sync::mpsc::sync_channel(1);
 
-    let index = CameraIndex::Index(0);
     let camera = CameraCapture::try_new_from_index(index, notify_sender).unwrap();
 
     let histogram_background = palette.at(0.0).to_rgba8();
@@ -68,14 +69,13 @@ fn main() {
     let mut min_hist = 0.0;
     let mut max_hist = 0.0;
 
-    let mut last_detection = None;
+    let mut face_tracker = FaceTracker::new();
+    let mut last_sequence = None;
 
     let color_red = Scalar::new(0.0, 0.0, 255.0, -1.0);
     let color_green = Scalar::new(0.0, 255.0, 0.0, -1.0);
-
-    let sample_history_length = 90;
-    let mut sample_history = VecDeque::with_capacity(sample_history_length);
-    let mut sample_count = 0;
+    let color_skin = Scalar::new(0.0, 255.0, 255.0, -1.0);
+    let mut last_reading = Reading::default();
 
     while let Ok(FrameNotification::NewFrame { fps: _fps }) = new_frame_notification.recv() {
         let mut bgr_buffer = match camera.frame() {
@@ -88,65 +88,37 @@ fn main() {
 
         face_detector.provide_image(&bgr_buffer);
 
-        let color = match face_detector.face() {
-            None => color_red,
-            Some((true, region)) => {
-                last_detection = Some(region);
-                color_green
-            }
-            Some((false, region)) => {
-                last_detection = Some(region);
-                color_red
-            }
+        // The tracker predicts every frame and blends in each detection once.
+        let detection = face_detector.face();
+        let new_detection = detection.filter(|d| Some(d.sequence) != last_sequence);
+        last_sequence = detection.map(|d| d.sequence);
+        let tracked_face = face_tracker.step(new_detection.map(|d| d.rect));
+        let color = if detection.is_some_and(|d| d.fresh) {
+            color_green
+        } else {
+            color_red
         };
 
-        if let Some(region) = last_detection {
-            let roi = Mat::roi(&bgr_buffer, region).unwrap();
-            let mean = mean(&roi, &no_array()).unwrap();
-
-            // Sample and hold.
-            // let sample = mean[1] / 255.0;
-            let sample = (mean[0] + mean[1] + mean[2]) / (255.0 * 3.0);
-
-            // Keep a moving average range.
-            if sample_history.len() == sample_history_length {
-                sample_history.pop_front();
+        if let Some(face) = tracked_face {
+            let skin_regions = skin::regions(face, bgr_buffer.size().unwrap());
+            if let Some(rgb) = skin::mean_rgb(&bgr_buffer, &skin_regions).unwrap() {
+                sample_spectrogram.sample_and_hold(rgb);
             }
-            sample_history.push_back(sample);
-            let min = sample_history
-                .iter()
-                .min_by(|&x, &y| x.partial_cmp(y).unwrap_or(Ordering::Equal))
-                .unwrap();
-            let max = sample_history
-                .iter()
-                .max_by(|&x, &y| x.partial_cmp(y).unwrap_or(Ordering::Equal))
-                .unwrap();
 
-            sample_count += 1;
-            let sample_adjusted = (sample - min) / (max - min);
-
-            sample_spectrogram.sample_and_hold(sample_adjusted);
-            println!("Sample #{sample_count:5}: {sample_adjusted:.4} ({sample:.6} in {min:.6} .. {max:.6})");
-
-            draw_box_around_face(&mut bgr_buffer, region, &color).unwrap();
-
-            rectangle(
-                &mut bgr_buffer,
-                Rect::new(
-                    0,
-                    (CameraCapture::CAMERA_CAPTURE_HEIGHT as f64
-                        - CameraCapture::CAMERA_CAPTURE_HEIGHT as f64 * sample_adjusted)
-                        as _,
-                    5,
-                    (CameraCapture::CAMERA_CAPTURE_HEIGHT as i32 - HISTOGRAM_HEIGHT) as _,
-                ),
-                Scalar::from_array([0.0, 0.0, 255.0, 0.0]),
-                FILLED,
-                LINE_4,
-                0,
-            )
-            .unwrap();
+            draw_box_around_face(&mut bgr_buffer, face, &color).unwrap();
+            for &region in &skin_regions {
+                draw_box_around_face(&mut bgr_buffer, region, &color_skin).unwrap();
+            }
         }
+
+        let reading = sample_spectrogram.reading();
+        if reading != last_reading {
+            let [bpm_line, hrv_line] = reading_lines(reading);
+            println!("{bpm_line}  {hrv_line}");
+            last_reading = reading;
+        }
+
+        draw_reading(&mut bgr_buffer, reading).unwrap();
 
         update_spectrogram_display(
             &palette,
@@ -159,11 +131,12 @@ fn main() {
             max_idx,
         );
 
-        let mut spectrogram_region = Mat::roi(
-            &bgr_buffer,
+        let rows = bgr_buffer.rows();
+        let mut spectrogram_region = Mat::roi_mut(
+            &mut bgr_buffer,
             Rect::new(
                 0,
-                bgr_buffer.rows() - HISTOGRAM_HEIGHT,
+                rows - HISTOGRAM_HEIGHT,
                 HISTOGRAM_WIDTH,
                 HISTOGRAM_HEIGHT,
             ),
@@ -183,6 +156,10 @@ fn main() {
     }
 }
 
+/// Adds the latest spectrum as the bottom row of `spectrogram_buffer` at most every 30 ms.
+///
+/// The row shows the bins from `min_idx` to `max_idx`, scaled to the smoothed
+/// minimum and maximum of the band. Then the image scrolls up by one row.
 fn update_spectrogram_display(
     palette: &Gradient,
     sample_spectrogram: &SampleSpectrogram,
@@ -226,14 +203,19 @@ fn update_spectrogram_display(
 
         let bin_width = (1.0 / (take_n as f64) * (HISTOGRAM_WIDTH as f64)) as usize;
 
+        let range = max - min;
         for (i, &value) in spectrogram_column
             .iter()
             .skip(skip)
             .take(take_n)
             .enumerate()
         {
-            let sample = (value - min) / (max - min);
-            // let sample = value;
+            // A flat column has no range; show it as background.
+            let sample = if range > f64::EPSILON {
+                (value - min) / range
+            } else {
+                0.0
+            };
             let color = palette.at(sample);
             let rgb = color.to_rgba8();
 
@@ -247,20 +229,111 @@ fn update_spectrogram_display(
     }
 }
 
+/// Scrolls `histogram_buffer` up by one row. The bottom row stays as it is.
 fn shift_spectrogram(histogram_buffer: &mut Mat) {
+    // Source and destination overlap, so copy the source out first.
     let src = Mat::roi(
-        &histogram_buffer,
+        histogram_buffer,
         Rect::new(0, 1, HISTOGRAM_WIDTH, HISTOGRAM_HEIGHT - 1),
     )
+    .unwrap()
+    .try_clone()
     .unwrap();
-    let mut dst = Mat::roi(
-        &histogram_buffer,
+    let mut dst = Mat::roi_mut(
+        histogram_buffer,
         Rect::new(0, 0, HISTOGRAM_WIDTH, HISTOGRAM_HEIGHT - 1),
     )
     .unwrap();
     src.copy_to(&mut dst).unwrap();
 }
 
+/// Picks the camera from the first command-line argument.
+///
+/// No argument selects camera 0, a number selects that camera, and `--list`
+/// prints the available cameras. Returns `None` when the program should exit.
+fn camera_index_from_args() -> Option<CameraIndex> {
+    let Some(arg) = std::env::args().nth(1) else {
+        return Some(CameraIndex::Index(0));
+    };
+
+    if arg == "--list" {
+        match nokhwa::query(ApiBackend::Auto) {
+            Ok(cameras) if cameras.is_empty() => eprintln!("No cameras found"),
+            Ok(cameras) => {
+                for camera in cameras {
+                    println!("{}: {}", camera.index(), camera.human_name());
+                }
+            }
+            Err(e) => eprintln!("Failed to list cameras: {e}"),
+        }
+        return None;
+    }
+
+    if let Ok(index) = arg.parse() {
+        return Some(CameraIndex::Index(index));
+    }
+
+    eprintln!("Usage: heart-rate-detection [CAMERA_INDEX | --list]");
+    std::process::exit(2);
+}
+
+/// Writes the heart rate, its confidence and the experimental HRV in the top-left corner of `frame`.
+///
+/// The confidence shows also without a heart rate, so that the user can tune
+/// the threshold. The first heart rate shows after approximately 14 s.
+///
+/// # Errors
+///
+/// Returns an [`opencv::Error`] when the text cannot be drawn.
+fn draw_reading(frame: &mut Mat, reading: Reading) -> Result<(), opencv::Error> {
+    let [bpm_line, hrv_line] = reading_lines(reading);
+    let color = if reading.bpm.is_some() {
+        Scalar::new(0.0, 255.0, 0.0, 0.0)
+    } else {
+        Scalar::new(160.0, 160.0, 160.0, 0.0)
+    };
+
+    let lines = [(bpm_line, 0.8, 30), (hrv_line, 0.6, 58)];
+    for (text, scale, baseline) in lines {
+        put_text(
+            frame,
+            &text,
+            Point::new(10, baseline),
+            FONT_HERSHEY_SIMPLEX,
+            scale,
+            color,
+            2,
+            LINE_AA,
+            false,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Formats `reading` as a heart rate line and an HRV line. Unknown values show as `--`.
+fn reading_lines(reading: Reading) -> [String; 2] {
+    let bpm = reading
+        .bpm
+        .map_or_else(|| "--".to_owned(), |bpm| format!("{bpm:.0}"));
+    let peak = reading
+        .peak_bpm
+        .map_or_else(|| "--".to_owned(), |bpm| format!("{bpm:.0}"));
+    let rmssd = reading
+        .rmssd_ms
+        .map_or_else(|| "--".to_owned(), |ms| format!("{ms:.0} ms"));
+
+    [
+        format!("BPM {bpm}  peak {peak}  conf {:.2}", reading.confidence),
+        format!("RMSSD {rmssd} (experimental)"),
+    ]
+}
+
+/// Draws the outline of `face` on `frame` in `color`, 2 pixels wide.
+///
+/// # Errors
+///
+/// Returns an [`opencv::Error`] when the outline cannot be drawn.
 fn draw_box_around_face(frame: &mut Mat, face: Rect, color: &Scalar) -> Result<(), opencv::Error> {
     const THICKNESS: i32 = 2;
     const LINE_TYPE: i32 = 8;
