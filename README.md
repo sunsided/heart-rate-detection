@@ -2,7 +2,10 @@
 
 An experiment in measuring heart beat rates by observing color channel variations over time.
 
-Not working yet.
+The heart rate (BPM) works on a live camera. Heart rate variability (RMSSD) is shown but
+not usable yet, see [#6](https://github.com/sunsided/heart-rate-detection/issues/6).
+
+![Live view: face box, skin regions, heart rate overlay and the pulse-band spectrogram](images/screenshot.png)
 
 ## Usage
 
@@ -32,8 +35,6 @@ median-filtered over 5 seconds, gives the BPM.
 RMSSD comes from individual peaks of the filtered signal. Each beat time can be off by
 up to one 33 ms sample, which is as large as typical adult RMSSD values, so treat the
 number as experimental.
-
-![](images/test.jpg)
 
 ## Interbeat Interval (IBI) and Heart Rate Variability (HRV)
 
