@@ -293,7 +293,7 @@ fn shift_spectrogram(histogram_buffer: &mut Mat) {
 /// No argument selects camera 0, a number selects that camera, and `--list`
 /// prints the available cameras. Returns `None` when the program should exit.
 fn camera_index_from_args() -> Option<CameraIndex> {
-    let Some(arg) = std::env::args().nth(1).filter(|arg| arg != "--record") else {
+    let Some(arg) = positional_args().next() else {
         return Some(CameraIndex::Index(0));
     };
 
@@ -316,6 +316,19 @@ fn camera_index_from_args() -> Option<CameraIndex> {
 
     eprintln!("Usage: heart-rate-detection [CAMERA_INDEX] [--record FILE.csv] | --list");
     std::process::exit(2);
+}
+
+/// Returns the command-line arguments without the program name and without `--record FILE`.
+fn positional_args() -> impl Iterator<Item = String> {
+    let mut args = std::env::args().skip(1);
+    std::iter::from_fn(move || loop {
+        let arg = args.next()?;
+        if arg != "--record" {
+            return Some(arg);
+        }
+
+        args.next();
+    })
 }
 
 /// Returns the file after `--record` on the command line, if there is one.
